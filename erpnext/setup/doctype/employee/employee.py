@@ -443,7 +443,7 @@ def has_upload_permission(doc, ptype="read", user=None):
 
 
 @frappe.whitelist()
-def recalculate_medical_balance(employee_name):
+def recalculate_medical_balance(employee_name: str):
 	"""
 	Reset and recalculate medical_availed and medical_balance for the given employee based on approved Medical reimbursements for the current year.
 	"""
