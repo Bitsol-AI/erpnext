@@ -74,7 +74,10 @@ frappe.ui.form.on("Timesheet", {
 						},
 						callback: function (r) {
 							if (!r.exc) {
-								frappe.msgprint(__("Clockify data re-synced successfully."));
+								// the server shows its own message when the sync was incomplete
+								if (r.message) {
+									frappe.msgprint(__("Clockify data re-synced successfully."));
+								}
 								frm.reload_doc();
 							}
 						},
