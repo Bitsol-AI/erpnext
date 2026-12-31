@@ -64,13 +64,25 @@ sed -i 's/redis_socketio:/# redis_socketio:/g' Procfile
 
 bench get-app payments --branch ${githubbranch%"-hotfix"}
 bench get-app erpnext "${GITHUB_WORKSPACE}"
-# timesheet.py imports hrms, so its code must be on the bench. It is not installed on the test site.
+# timesheet.py imports hrms
 bench get-app https://github.com/Bitsol-AI/hrms --branch "${githubbranch}" --skip-assets
 
-if [ "$TYPE" == "server" ]; then bench setup requirements --dev; fi
+if [ "$TYPE" == "server" ]; then
+    bench get-app https://github.com/Bitsol-AI/erpnext_fcm --skip-assets
+    bench setup requirements --dev
+    # Packages that hrms and fcm_notification import but do not declare. Listing frappe makes pip
+    # keep its version pins.
+    bench pip install -e ./apps/frappe firebase_admin google-apps-meet
+fi
 
 wait $wkpid
 
 bench start &>> ~/frappe-bench/bench_start.log &
 CI=Yes bench build --app frappe &
 bench --site test_site reinstall --yes
+
+# Timesheet links to Employee Compliance Report, a DocType in hrms, so the tests need hrms on the site
+if [ "$TYPE" == "server" ]; then
+    bench --verbose --site test_site install-app fcm_notification
+    bench --verbose --site test_site install-app hrms
+fi

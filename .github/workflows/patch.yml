@@ -95,7 +95,7 @@ jobs:
           bash ${GITHUB_WORKSPACE}/.github/helper/install.sh
         env:
           DB: mariadb
-          TYPE: server
+          TYPE: patch
 
       - name: Run Patch Tests
         run: |
