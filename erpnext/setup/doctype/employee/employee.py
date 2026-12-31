@@ -452,6 +452,7 @@ def recalculate_medical_balance(employee_name):
 	employee.medical_balance = 0
 
 	from datetime import datetime
+
 	year_start = datetime.today().replace(month=1, day=1).date()
 	year_end = datetime.today().replace(month=12, day=31).date()
 

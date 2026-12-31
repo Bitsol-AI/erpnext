@@ -7,12 +7,21 @@ import json
 import frappe
 from frappe import _
 from frappe.model.document import Document
-from frappe.utils import add_to_date, flt, get_datetime, getdate, nowdate, time_diff_in_hours, today, time_diff_in_seconds
+from frappe.utils import (
+	add_to_date,
+	flt,
+	get_datetime,
+	getdate,
+	nowdate,
+	time_diff_in_hours,
+	time_diff_in_seconds,
+	today,
+)
 from hrms.hr.doctype.employee_checkin.employee_checkin import (
+	get_all_active_employees,
 	get_clockify_report_result,
 	get_clockify_report_task_id,
 	get_employee_clockify_details,
-	get_all_active_employees
 )
 
 from erpnext.controllers.queries import get_match_cond
@@ -130,7 +139,7 @@ class Timesheet(Document):
 			setattr(self, link_field_name, None)
 			frappe.log_error(
 				title="Employee Compliance Report Link Exception",
-				message=f"Error linking Employee Compliance Report for Timesheet {self.name}: {str(e)}",
+				message=f"Error linking Employee Compliance Report for Timesheet {self.name}: {e!s}",
 			)
 
 	def calculate_hours(self):
@@ -707,8 +716,8 @@ def _get_erpnext_project_map(clockify_project_api_ids: list) -> dict:
 def _get_active_timesheets_data(employee_id: str, date_to_sync_obj: object) -> tuple[set, dict]:
 	"""Fetches active timesheets for the day for an employee.
 	Returns:
-			all_active_ts_names (set): Names of all active timesheets for the employee/day.
-			project_to_ts_info_map (dict): Maps ERPNext project name to its active timesheet info (name, docstatus, total_hours).
+	                all_active_ts_names (set): Names of all active timesheets for the employee/day.
+	                project_to_ts_info_map (dict): Maps ERPNext project name to its active timesheet info (name, docstatus, total_hours).
 	"""
 	filters = {
 		"employee": employee_id,
@@ -767,7 +776,7 @@ def _get_or_create_task_map(
 				if key_api_id == task.clockify_task_id:
 					task_map[(key_api_id, key_subject)] = task.name
 
-	for (api_id, subject), erpnext_name in unique_clockify_tasks.items():
+	for api_id, subject in unique_clockify_tasks:
 		if (api_id, subject) in task_map:
 			continue
 
@@ -1040,13 +1049,13 @@ def _sync_single_employee_clockify_to_timesheet(employee_id, date_to_sync_str) -
 	2. Fetch Clockify data for the employee/day.
 	3. Process Clockify Projects:
 	   - If Clockify project has hours > 0:
-			 - If new TS: Create as Draft and save.
-			 - If existing TS (Draft/Submitted): Update details and save (docstatus unchanged by this script).
+	                 - If new TS: Create as Draft and save.
+	                 - If existing TS (Draft/Submitted): Update details and save (docstatus unchanged by this script).
 	   - If Clockify project has 0 hours:
-			 - If existing active TS found:
-			   - If Draft: Submit, then set docstatus = 2 and Save.
-			   - If Submitted: Set docstatus = 2 and Save.
-			 - Else, do nothing.
+	                 - If existing active TS found:
+	                   - If Draft: Submit, then set docstatus = 2 and Save.
+	                   - If Submitted: Set docstatus = 2 and Save.
+	                 - Else, do nothing.
 	   - Mark TS name as processed.
 	4. Reconcile: For orphaned active ERPNext Timesheets:
 	   - If Draft: Submit, then set docstatus = 2 and Save.
@@ -1109,9 +1118,7 @@ def _sync_single_employee_clockify_to_timesheet(employee_id, date_to_sync_str) -
 		return False
 
 	if not custom_user_id:
-		frappe.logger(script_log_title).info(
-			f"Clockify user ID is missing for Emp {employee_id}"
-		)
+		frappe.logger(script_log_title).info(f"Clockify user ID is missing for Emp {employee_id}")
 		return False
 
 	start_dt_for_report = get_datetime(f"{date_to_sync_str} 00:00:00")

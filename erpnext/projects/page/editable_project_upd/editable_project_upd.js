@@ -232,10 +232,16 @@ frappe.pages["editable_project_upd"].on_page_load = function (wrapper) {
 		}
 
 		// Sorting state
-		if (typeof window.dateSortOrder === 'undefined') window.dateSortOrder = 'desc';
+		if (typeof window.dateSortOrder === "undefined") window.dateSortOrder = "desc";
 
 		const columns = [
-			{ id: "date", label: `Date <span class='date-sort-arrows' style='cursor:pointer;'>${window.dateSortOrder === 'asc' ? '▲' : '▼'}</span>`, format: (v) => (v ? frappe.datetime.str_to_user(v) : "") },
+			{
+				id: "date",
+				label: `Date <span class='date-sort-arrows' style='cursor:pointer;'>${
+					window.dateSortOrder === "asc" ? "▲" : "▼"
+				}</span>`,
+				format: (v) => (v ? frappe.datetime.str_to_user(v) : ""),
+			},
 			{
 				id: "project_name",
 				label: "Project",
@@ -246,16 +252,20 @@ frappe.pages["editable_project_upd"].on_page_load = function (wrapper) {
 			{ id: "risks_red_flags", label: "Risks" },
 			{ id: "recources", label: "Resources" },
 			{ id: "decision_support", label: "Decisions / Support" },
-			{ id: "deadline", label: "Next Deadline", format: (v) => (v ? frappe.datetime.str_to_user(v) : "") },
+			{
+				id: "deadline",
+				label: "Next Deadline",
+				format: (v) => (v ? frappe.datetime.str_to_user(v) : ""),
+			},
 			{ id: "next_milestones", label: "Next Milestones" },
 			{ id: "action", label: "Action" },
 		];
 
 		// Sort page_data by date
 		page_data.sort((a, b) => {
-			const dateA = a.date || '';
-			const dateB = b.date || '';
-			if (window.dateSortOrder === 'asc') {
+			const dateA = a.date || "";
+			const dateB = b.date || "";
+			if (window.dateSortOrder === "asc") {
 				return dateA.localeCompare(dateB);
 			} else {
 				return dateB.localeCompare(dateA);
@@ -296,8 +306,8 @@ frappe.pages["editable_project_upd"].on_page_load = function (wrapper) {
         `);
 
 		// Add click event for date sort arrows
-		table_container.find('.date-sort-arrows').on('click', function() {
-			window.dateSortOrder = window.dateSortOrder === 'asc' ? 'desc' : 'asc';
+		table_container.find(".date-sort-arrows").on("click", function () {
+			window.dateSortOrder = window.dateSortOrder === "asc" ? "desc" : "asc";
 			render_table();
 		});
 	}
