@@ -27,6 +27,9 @@ fi
 
 
 if [ "$DB" == "mariadb" ];then
+    # The MariaDB 11.8 client requires SSL by default, but the CI database server does not offer it.
+    printf '[client]\nskip-ssl\n' > ~/.my.cnf
+
     mariadb --host 127.0.0.1 --port 3306 -u root -proot -e "SET GLOBAL character_set_server = 'utf8mb4'"
     mariadb --host 127.0.0.1 --port 3306 -u root -proot -e "SET GLOBAL collation_server = 'utf8mb4_unicode_ci'"
 
