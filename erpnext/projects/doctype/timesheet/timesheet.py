@@ -653,6 +653,40 @@ def get_list_context(context=None):
 # --- Helper Functions for Clockify Sync ---
 
 
+def _fetch_clockify_report_projects(
+	workspace_id: str, date_str: str, clockify_user_id: str, api_key: str, script_log_title: str
+) -> list | None:
+	"""Returns the project groups of one workspace's report for the day.
+
+	An empty list means Clockify answered and there are no entries. None means the report
+	could not be fetched, so nothing is known about the day's entries in that workspace.
+	"""
+	try:
+		report_task_id = get_clockify_report_task_id(
+			workspace_id,
+			get_datetime(f"{date_str} 00:00:00"),
+			get_datetime(f"{date_str} 23:59:59"),
+			clockify_user_id,
+			api_key,
+		)
+		if not report_task_id:
+			return None
+
+		report = get_clockify_report_result(workspace_id, report_task_id, api_key)
+	except Exception:
+		frappe.log_error(
+			message=f"Error fetching the Clockify report of workspace {workspace_id} for {date_str}\n{frappe.get_traceback()}",
+			title=script_log_title,
+		)
+		return None
+
+	# a report always has totals; without them this is some other response
+	if not isinstance(report, dict) or not ("groupOne" in report or "totals" in report):
+		return None
+
+	return report.get("groupOne") or []
+
+
 def _get_erpnext_project_map(clockify_project_api_ids: list) -> dict:
 	"""Fetches ERPNext projects and maps their Clockify API ID to ERPNext project name."""
 	erpnext_project_map = {}
@@ -674,7 +708,7 @@ def _get_active_timesheets_data(employee_id: str, date_to_sync_obj: object) -> t
 	"""Fetches active timesheets for the day for an employee.
 	Returns:
 			all_active_ts_names (set): Names of all active timesheets for the employee/day.
-			project_to_ts_info_map (dict): Maps ERPNext project name to its active timesheet info (name, docstatus).
+			project_to_ts_info_map (dict): Maps ERPNext project name to its active timesheet info (name, docstatus, total_hours).
 	"""
 	filters = {
 		"employee": employee_id,
@@ -683,7 +717,7 @@ def _get_active_timesheets_data(employee_id: str, date_to_sync_obj: object) -> t
 		"docstatus": ["in", [0, 1]],
 	}
 	active_ts_docs = frappe.get_all(
-		"Timesheet", filters=filters, fields=["name", "parent_project", "docstatus"]
+		"Timesheet", filters=filters, fields=["name", "parent_project", "docstatus", "total_hours"]
 	)
 
 	all_active_ts_names = {ts.get("name") for ts in active_ts_docs}
@@ -693,6 +727,7 @@ def _get_active_timesheets_data(employee_id: str, date_to_sync_obj: object) -> t
 			project_to_ts_info_map[ts.get("parent_project")] = {
 				"name": ts.get("name"),
 				"docstatus": ts.get("docstatus"),
+				"total_hours": ts.get("total_hours"),
 			}
 	return all_active_ts_names, project_to_ts_info_map
 
@@ -784,6 +819,8 @@ def _cancel_erpnext_timesheet(
 	script_log_title: str,
 ) -> bool:
 	"""Cancels an ERPNext Timesheet (Draft or Submitted)."""
+	savepoint = "clockify_timesheet_cancel"
+	frappe.db.savepoint(savepoint)
 	try:
 		ts_to_cancel_doc = frappe.get_doc("Timesheet", timesheet_name)
 		ts_to_cancel_doc.flags.ignore_permissions = True
@@ -810,6 +847,8 @@ def _cancel_erpnext_timesheet(
 		)
 		return True
 	except Exception as e:
+		# the cancelled status is written before links are checked, so a refused cancel must be undone
+		frappe.db.rollback(save_point=savepoint)
 		frappe.log_error(
 			message=f"Error during {log_reason_prefix.lower()} cancellation for TS '{timesheet_name}': {e}",
 			title=script_log_title,
@@ -868,6 +907,8 @@ def _handle_positive_hours_project(
 	is_newly_created_ts = False
 	existing_active_ts_name = existing_ts_info.get("name") if existing_ts_info else None
 	existing_ts_docstatus = existing_ts_info.get("docstatus") if existing_ts_info else None
+	savepoint = "clockify_project_sync"
+	frappe.db.savepoint(savepoint)
 
 	if existing_active_ts_name:
 		if existing_ts_docstatus == 1:  # Submitted: Cancel this one, new one will be created
@@ -884,11 +925,13 @@ def _handle_positive_hours_project(
 				)
 				# The name is added to processed_timesheet_names by the caller if this helper returns a new name
 			except Exception as e_cancel:
+				# e.g. linked to a submitted Salary Slip or Sales Invoice: keep it, without a duplicate
+				frappe.db.rollback(save_point=savepoint)
 				frappe.log_error(
-					f"Failed to cancel submitted TS {existing_active_ts_name} for replacement: {e_cancel}",
+					message=f"Failed to cancel submitted TS {existing_active_ts_name} for replacement: {e_cancel}",
 					title=script_log_title,
 				)
-				# Proceed to create a new one anyway, orphan logic might catch the old one if cancellation failed badly.
+				return None
 		elif existing_ts_docstatus == 0:  # Draft: Update this one
 			print(
 				f"DEBUG: Updating existing Draft TS {existing_active_ts_name} for Proj {erpnext_project_name}."
@@ -944,6 +987,8 @@ def _handle_positive_hours_project(
 		)
 		return timesheet_to_process.name
 	except Exception as e_save:
+		# also restores the submitted timesheet cancelled above, which has no replacement now
+		frappe.db.rollback(save_point=savepoint)
 		frappe.log_error(
 			message=f"Save failed for TS for Emp {employee_doc.name}, Proj '{erpnext_project_name}'. Error: {e_save}",
 			title=script_log_title,
@@ -974,6 +1019,20 @@ def _handle_zero_hours_project(
 # --- Main Sync Function ---
 @frappe.whitelist()
 def sync_single_employee_clockify_to_timesheet(employee_id, date_to_sync_str):
+	"""Re-sync one employee's Clockify entries for one day ("Resync Clockify" button on the Timesheet form)."""
+	is_complete = _sync_single_employee_clockify_to_timesheet(employee_id, date_to_sync_str)
+	if not is_complete:
+		frappe.msgprint(
+			_(
+				"Clockify could not be synced completely. Timesheets that could not be updated or cancelled were left as they were. Check that the Employee has a Clockify user, and the Error Log for details."
+			),
+			title=_("Sync Incomplete"),
+			indicator="orange",
+		)
+	return is_complete
+
+
+def _sync_single_employee_clockify_to_timesheet(employee_id, date_to_sync_str) -> bool:
 	"""
 	Syncs Clockify time entries for a single employee for a specific date.
 	Strategy:
@@ -992,6 +1051,10 @@ def sync_single_employee_clockify_to_timesheet(employee_id, date_to_sync_str):
 	4. Reconcile: For orphaned active ERPNext Timesheets:
 	   - If Draft: Submit, then set docstatus = 2 and Save.
 	   - If Submitted: Set docstatus = 2 and Save.
+	   Skipped when the report of any workspace could not be fetched: a timesheet missing from an
+	   incomplete result is not known to be missing from Clockify.
+
+	Returns True if every workspace was fetched and every timesheet was saved or cancelled, else False.
 	"""
 	script_log_title = "Clockify Timesheet Sync"
 	date_to_sync_obj = getdate(date_to_sync_str)
@@ -1005,7 +1068,7 @@ def sync_single_employee_clockify_to_timesheet(employee_id, date_to_sync_str):
 			message=f"Error fetching active timesheets for {employee_id} on {date_to_sync_str}: {e}",
 			title=script_log_title,
 		)
-		return
+		return False
 
 	processed_timesheet_names = set()
 
@@ -1028,7 +1091,7 @@ def sync_single_employee_clockify_to_timesheet(employee_id, date_to_sync_str):
 				message=f"Failed to create Activity Type '{default_activity_type_name}'. Error: {e}. Please create it manually. Aborting sync for {employee_id}.",
 				title=script_log_title,
 			)
-			return
+			return False
 
 	(
 		custom_api_key,
@@ -1043,38 +1106,31 @@ def sync_single_employee_clockify_to_timesheet(employee_id, date_to_sync_str):
 			message=f"Clockify system settings are missing for Emp {employee_id}",
 			title=script_log_title,
 		)
-		return
+		return False
 
 	if not custom_user_id:
 		frappe.logger(script_log_title).info(
 			f"Clockify user ID is missing for Emp {employee_id}"
 		)
-		return
-
+		return False
 
 	start_dt_for_report = get_datetime(f"{date_to_sync_str} 00:00:00")
 	all_clockify_project_data_from_report = []
-	if custom_api_key and workspace_ids and custom_user_id:
-		for workspace_id in workspace_ids:
-			report_task_id = get_clockify_report_task_id(
-				workspace_id,
-				start_dt_for_report,
-				get_datetime(f"{date_to_sync_str} 23:59:59"),
-				custom_user_id,
-				custom_api_key,
-			)
-			if not report_task_id:
-				continue
-			report_result = get_clockify_report_result(workspace_id, report_task_id, custom_api_key)
-			if report_result and report_result.get("groupOne"):
-				all_clockify_project_data_from_report.extend(report_result["groupOne"])
-			else:
-				continue
+	failed_workspace_ids = []
+	for workspace_id in workspace_ids:
+		projects = _fetch_clockify_report_projects(
+			workspace_id, date_to_sync_str, custom_user_id, custom_api_key, script_log_title
+		)
+		if projects is None:
+			failed_workspace_ids.append(workspace_id)
+		else:
+			all_clockify_project_data_from_report.extend(projects)
 
 	clockify_project_api_ids_from_report = [
 		p.get("_id") for p in all_clockify_project_data_from_report if p.get("_id")
 	]
 	erpnext_project_map = _get_erpnext_project_map(clockify_project_api_ids_from_report)
+	has_failed_timesheet = False
 
 	for clockify_project_entry in all_clockify_project_data_from_report:
 		clockify_project_api_id = clockify_project_entry.get("_id")
@@ -1112,6 +1168,20 @@ def sync_single_employee_clockify_to_timesheet(employee_id, date_to_sync_str):
 		)
 		existing_ts_info = project_to_ts_info_map.get(erpnext_project_name)
 
+		# entries whose Task could not be created are left out of the timesheet
+		hours_without_task = sum(
+			entry["hours"]
+			for entry in time_entries_for_this_project_list
+			if entry["task_subject"] and not task_map.get((entry["task_api_id"], entry["task_subject"]))
+		)
+		if hours_without_task:
+			has_failed_timesheet = True
+			hours_to_save = flt(current_project_total_hours_from_clockify - hours_without_task, 2)
+			if existing_ts_info and hours_to_save <= flt(existing_ts_info.get("total_hours"), 2):
+				# do not replace it with one that has fewer hours
+				processed_timesheet_names.add(existing_ts_info.get("name"))
+				continue
+
 		processed_ts_name_for_project = None
 		if current_project_total_hours_from_clockify > 0:
 			processed_ts_name_for_project = _handle_positive_hours_project(
@@ -1142,13 +1212,28 @@ def sync_single_employee_clockify_to_timesheet(employee_id, date_to_sync_str):
 				# If a new timesheet replaced an old one (e.g. submitted was cancelled, new draft created)
 				# Ensure the old one (if it was different) is also marked as processed (implicitly by being cancelled and replaced)
 				processed_timesheet_names.add(existing_ts_info.get("name"))
+		elif current_project_total_hours_from_clockify > 0 or existing_ts_info:
+			# could not be saved or cancelled: keep the existing timesheet
+			has_failed_timesheet = True
+			if existing_ts_info:
+				processed_timesheet_names.add(existing_ts_info.get("name"))
+
+	if failed_workspace_ids:
+		frappe.log_error(
+			message=f"No Clockify report for Emp {employee_id} on {date_to_sync_str} from workspace(s) {', '.join(failed_workspace_ids)}. Timesheets missing from the fetched data were not cancelled.",
+			title=script_log_title,
+		)
+		return False
 
 	# Reconcile orphaned timesheets
 	orphaned_timesheet_names = all_active_ts_names_for_day - processed_timesheet_names
 	for orphaned_ts_name in orphaned_timesheet_names:
-		_cancel_erpnext_timesheet(
+		if not _cancel_erpnext_timesheet(
 			orphaned_ts_name, employee_id, date_to_sync_str, "Orphaned", script_log_title
-		)
+		):
+			has_failed_timesheet = True
+
+	return not has_failed_timesheet
 
 
 def _bulk_sync_clockify(from_date, to_date):
@@ -1173,7 +1258,7 @@ def _bulk_sync_clockify(from_date, to_date):
 		date_to_process_str = current_date.strftime("%Y-%m-%d")
 		for emp in active_employees:
 			try:
-				sync_single_employee_clockify_to_timesheet(emp["name"], date_to_process_str)
+				_sync_single_employee_clockify_to_timesheet(emp["name"], date_to_process_str)
 			except Exception as e:
 				frappe.log_error(
 					message=f"Error in bulk sync for Emp {emp['name']} on {date_to_process_str}: {e}",
@@ -1230,7 +1315,7 @@ def run_daily_clockify_sync():
 	for emp in active_employees:
 		frappe.logger(script_log_title).info(f"Processing sync for employee: {emp['name']}")
 		try:
-			sync_single_employee_clockify_to_timesheet(emp["name"], date_to_process_str)
+			_sync_single_employee_clockify_to_timesheet(emp["name"], date_to_process_str)
 		except Exception as e:
 			# Catching any unexpected errors during the processing for a single employee
 			frappe.log_error(

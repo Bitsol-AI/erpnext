@@ -3,13 +3,18 @@
 
 import datetime
 import unittest
+from unittest.mock import patch
 
 import frappe
-from frappe.tests.utils import change_settings
+from frappe.tests.utils import FrappeTestCase, change_settings
 from frappe.utils import add_to_date, now_datetime, nowdate
 
 from erpnext.accounts.doctype.sales_invoice.test_sales_invoice import create_sales_invoice
-from erpnext.projects.doctype.timesheet.timesheet import OverlapError, make_sales_invoice
+from erpnext.projects.doctype.timesheet.timesheet import (
+	OverlapError,
+	make_sales_invoice,
+	sync_single_employee_clockify_to_timesheet,
+)
 from erpnext.setup.doctype.employee.test_employee import make_employee
 
 
@@ -201,6 +206,182 @@ class TestTimesheet(unittest.TestCase):
 		ts.total_billed_amount = 200
 		ts.calculate_percentage_billed()
 		self.assertEqual(ts.per_billed, 100)
+
+
+class TestClockifyTimesheetSync(FrappeTestCase):
+	"""Bitsol: Clockify -> Timesheet sync, with the hrms Clockify helpers replaced by a fake"""
+
+	DATE = "2025-06-03"
+
+	def setUp(self):
+		frappe.set_user("Administrator")
+		# every synced timesheet starts at 00:00, so several projects a day need these settings
+		for field in ("ignore_employee_time_overlap", "ignore_user_time_overlap"):
+			frappe.db.set_single_value("Projects Settings", field, 1)
+		self.employee = make_employee("test_clockify_sync@example.com", company="_Test Company")
+		self.projects = {}
+		for key in ("clockify-a", "clockify-b"):
+			project = frappe.get_doc(
+				doctype="Project", project_name=f"_Test {key}", company="_Test Company"
+			).insert()
+			project.db_set("clockify_project_id", key)
+			self.projects[key] = project.name
+
+	def tearDown(self):
+		frappe.set_user("Administrator")
+		frappe.db.rollback()
+
+	def report(self, *project_ids, hours=2):
+		return {
+			"totals": [{}],
+			"groupOne": [
+				{
+					"_id": project_id,
+					"children": [
+						{
+							"_id": f"task-{project_id}",
+							"name": f"Task {project_id}",
+							"children": [{"name": "work", "duration": hours * 3600}],
+						}
+					],
+				}
+				for project_id in project_ids
+			],
+		}
+
+	def sync(self, reports, failing_start=()):
+		"""reports: workspace id -> report, or an exception to raise"""
+
+		def get_result(workspace_id, *args):
+			if isinstance(reports[workspace_id], Exception):
+				raise reports[workspace_id]
+			return reports[workspace_id]
+
+		with patch.multiple(
+			"erpnext.projects.doctype.timesheet.timesheet",
+			get_employee_clockify_details=lambda employee: (
+				"key",
+				"clockify-user",
+				list(reports),
+				frappe.get_doc("Employee", employee),
+				None,
+			),
+			get_clockify_report_task_id=lambda ws, *args: None if ws in failing_start else f"report-{ws}",
+			get_clockify_report_result=get_result,
+		):
+			return sync_single_employee_clockify_to_timesheet(self.employee, self.DATE)
+
+	def active_timesheets(self):
+		timesheets = frappe.get_all(
+			"Timesheet",
+			filters={"employee": self.employee, "start_date": self.DATE, "docstatus": ["<", 2]},
+			fields=["name", "parent_project", "docstatus", "total_hours"],
+		)
+		by_project = {ts.parent_project: ts for ts in timesheets}
+		self.assertEqual(len(by_project), len(timesheets), "duplicate timesheets for a project")
+		return by_project
+
+	def test_failed_fetch_keeps_timesheets(self):
+		self.assertTrue(self.sync({"ws": self.report("clockify-a", "clockify-b")}))
+		frappe.get_doc("Timesheet", self.active_timesheets()[self.projects["clockify-a"]].name).submit()
+		before = self.active_timesheets()
+		self.assertEqual(len(before), 2)
+
+		# not ready or an error status, a network error, an unexpected body
+		for failure in (None, ConnectionError("down"), {"message": "Too many requests"}):
+			with self.subTest(failure=failure):
+				self.assertFalse(self.sync({"ws": failure}))
+				self.assertEqual(self.active_timesheets(), before)
+
+		# the report could not even be requested
+		self.assertFalse(self.sync({"ws": self.report()}, failing_start=("ws",)))
+		self.assertEqual(self.active_timesheets(), before)
+
+	def test_one_failed_workspace_updates_but_does_not_cancel(self):
+		self.sync({"ws1": self.report("clockify-a"), "ws2": self.report("clockify-b")})
+
+		self.assertFalse(self.sync({"ws1": self.report("clockify-a", hours=5), "ws2": None}))
+
+		active = self.active_timesheets()
+		self.assertEqual(active[self.projects["clockify-a"]].total_hours, 5)
+		self.assertEqual(active[self.projects["clockify-b"]].total_hours, 2)
+
+	def test_entries_removed_from_clockify_still_cancel(self):
+		self.sync({"ws": self.report("clockify-a", "clockify-b")})
+
+		self.assertTrue(self.sync({"ws": self.report("clockify-a")}))
+		self.assertEqual(list(self.active_timesheets()), [self.projects["clockify-a"]])
+
+		# a successful report without entries, with and without the groupOne key
+		self.assertTrue(self.sync({"ws": {"totals": []}}))
+		self.assertEqual(self.active_timesheets(), {})
+		self.sync({"ws": self.report("clockify-a")})
+		self.assertTrue(self.sync({"ws": self.report()}))
+		self.assertEqual(self.active_timesheets(), {})
+
+	def test_failed_save_keeps_existing_timesheet(self):
+		for submitted in (False, True):
+			with self.subTest(submitted=submitted):
+				self.sync({"ws": self.report("clockify-a")})
+				if submitted:
+					frappe.get_doc(
+						"Timesheet", self.active_timesheets()[self.projects["clockify-a"]].name
+					).submit()
+				before = self.active_timesheets()
+
+				with patch(
+					"erpnext.projects.doctype.timesheet.timesheet.Timesheet.before_save",
+					side_effect=frappe.ValidationError("cannot save"),
+					create=True,
+				):
+					self.assertFalse(self.sync({"ws": self.report("clockify-a", hours=5)}))
+
+				self.assertEqual(self.active_timesheets(), before)
+
+	def test_refused_cancel_keeps_submitted_timesheet(self):
+		self.sync({"ws": self.report("clockify-a")})
+		frappe.get_doc("Timesheet", self.active_timesheets()[self.projects["clockify-a"]].name).submit()
+		before = self.active_timesheets()
+
+		# more hours, zero hours and no entries at all; links are checked after the status is written
+		for report in (
+			self.report("clockify-a", hours=5),
+			self.report("clockify-a", hours=0),
+			self.report(),
+		):
+			with (
+				self.subTest(report=report),
+				patch(
+					"erpnext.projects.doctype.timesheet.timesheet.Timesheet.check_no_back_links_exist",
+					side_effect=frappe.LinkExistsError("linked to a Salary Slip"),
+				) as check_links,
+			):
+				self.assertFalse(self.sync({"ws": report}))
+				check_links.assert_called_once()
+				self.assertEqual(self.active_timesheets(), before)
+
+	def test_failed_task_creation_keeps_existing_timesheet(self):
+		self.sync({"ws": self.report("clockify-a")})
+		before = self.active_timesheets()
+
+		report = self.report("clockify-a", hours=1)
+		report["groupOne"][0]["children"].append(
+			{"_id": "task-new", "name": "New task", "children": [{"name": "work", "duration": 6 * 3600}]}
+		)
+		with patch(
+			"erpnext.projects.doctype.task.task.Task.validate",
+			side_effect=frappe.ValidationError("invalid task"),
+		):
+			self.assertFalse(self.sync({"ws": report}))
+			self.assertEqual(self.active_timesheets(), before)
+
+			# still updated when the entries that can be saved add up to more hours
+			report["groupOne"][0]["children"][0]["children"][0]["duration"] = 3 * 3600
+			self.assertFalse(self.sync({"ws": report}))
+			self.assertEqual(self.active_timesheets()[self.projects["clockify-a"]].total_hours, 3)
+
+		self.assertTrue(self.sync({"ws": report}))
+		self.assertEqual(self.active_timesheets()[self.projects["clockify-a"]].total_hours, 9)
 
 
 def make_timesheet(
