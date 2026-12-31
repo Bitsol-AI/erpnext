@@ -64,6 +64,8 @@ sed -i 's/redis_socketio:/# redis_socketio:/g' Procfile
 
 bench get-app payments --branch ${githubbranch%"-hotfix"}
 bench get-app erpnext "${GITHUB_WORKSPACE}"
+# timesheet.py imports hrms, so its code must be on the bench. It is not installed on the test site.
+bench get-app https://github.com/Bitsol-AI/hrms --branch "${githubbranch}" --skip-assets
 
 if [ "$TYPE" == "server" ]; then bench setup requirements --dev; fi
 

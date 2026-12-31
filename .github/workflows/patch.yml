@@ -127,7 +127,7 @@ jobs:
             pgrep honcho | xargs kill
             rm -rf ~/frappe-bench/env
             bench -v setup env
-            bench pip install -e ./apps/erpnext
+            bench pip install -e ./apps/erpnext -e ./apps/hrms
             bench start &>> ~/frappe-bench/bench_start.log &
 
             bench --site test_site migrate
@@ -142,7 +142,7 @@ jobs:
           pgrep honcho | xargs kill
           rm -rf ~/frappe-bench/env
           bench -v setup env
-          bench pip install -e ./apps/erpnext
+          bench pip install -e ./apps/erpnext -e ./apps/hrms
           bench start &>> ~/frappe-bench/bench_start.log &
 
           bench --site test_site migrate
