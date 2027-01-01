@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import frappe
 from frappe.handler import run_doc_method
+from frappe.tests.utils import change_settings
 
 from erpnext.accounts.doctype.accounting_dimension.test_accounting_dimension import (
 	create_dimension,
@@ -331,6 +332,62 @@ class TestPOSClosingEntry(unittest.TestCase):
 		batch_qty_with_pos = get_batch_qty(batch_no, "_Test Warehouse - _TC", item_code)
 		self.assertEqual(batch_qty_with_pos, 10.0)
 
+	def test_cancelling_pos_closing_entry_restores_batch_qty(self):
+		from erpnext.stock.doctype.batch.batch import get_batch_qty
+
+		item_code = make_item(
+			"_Test Item With Batch For POS Closing Cancel",
+			properties={
+				"is_stock_item": 1,
+				"has_batch_no": 1,
+				"batch_number_series": "BATCH-POS-CLOSING-CANCEL-.####",
+				"create_new_batch": 1,
+			},
+		).name
+		se = make_stock_entry(target="_Test Warehouse - _TC", item_code=item_code, qty=10, basic_rate=100)
+		batch_no = get_batch_from_bundle(se.items[0].serial_and_batch_bundle)
+
+		test_user, pos_profile = init_user_and_profile()
+		opening_entry = create_opening_entry(pos_profile, test_user.name)
+		pos_inv = create_pos_invoice(
+			item_code=item_code,
+			qty=2,
+			rate=300,
+			use_serial_batch_fields=1,
+			batch_no=batch_no,
+			do_not_submit=True,
+		)
+		pos_inv.payments[0].amount = pos_inv.grand_total
+		pos_inv.submit()
+
+		pos_return = make_sales_return(pos_inv.name)
+		pos_return.items[0].qty = -1
+		pos_return.payments[0].amount = -300
+		pos_return.submit()
+
+		pcv_doc = make_closing_entry_from_opening(opening_entry)
+		pcv_doc.submit()
+		self.assertEqual(frappe.db.get_value("Batch", batch_no, "batch_qty"), 9)
+
+		pcv_doc.reload()
+		pcv_doc.cancel()
+		self.assertEqual(frappe.db.get_value("Batch", batch_no, "batch_qty"), 10)
+
+		bundle = frappe.db.get_value(
+			"Serial and Batch Bundle",
+			pos_inv.items[0].serial_and_batch_bundle,
+			["voucher_type", "voucher_no", "docstatus", "is_cancelled"],
+			as_dict=True,
+		)
+		self.assertEqual(
+			bundle,
+			{"voucher_type": "POS Invoice", "voucher_no": pos_inv.name, "docstatus": 1, "is_cancelled": 0},
+		)
+
+		make_closing_entry_from_opening(opening_entry).submit()
+		self.assertEqual(frappe.db.get_value("Batch", batch_no, "batch_qty"), 9)
+		self.assertEqual(get_batch_qty(batch_no, "_Test Warehouse - _TC", item_code), 9)
+
 	def test_closing_consolidates_sale_of_batch_disabled_after_sale(self):
 		opening_entry, pos_invoice, batch_no = self.make_session_with_batch_sale()
 		frappe.db.set_value("Batch", batch_no, "disabled", 1)
@@ -423,12 +480,96 @@ class TestPOSClosingEntry(unittest.TestCase):
 		expected = {row.mode_of_payment: row.expected_amount for row in closing_entry.payment_reconciliation}
 		self.assertEqual(expected, {"Cash": 90, self.card_mode: 0})
 
+	@change_settings("Accounts Settings", {"post_change_gl_entries": 0})
+	def test_change_is_taken_once_from_cash_ledger_with_two_cash_modes(self):
+		test_user, pos_profile = init_user_and_profile()
+		frappe.set_user("Administrator")
+		self.card_mode = f"_Test Cash Drawer {frappe.generate_hash(length=8)}"
+		frappe.get_doc(
+			{
+				"doctype": "Mode of Payment",
+				"mode_of_payment": self.card_mode,
+				"type": "Cash",
+				"accounts": [{"company": "_Test Company", "default_account": "Cash - _TC"}],
+			}
+		).insert()
+		pos_profile.append("payments", {"mode_of_payment": self.card_mode})
+		pos_profile.save()
+		frappe.set_user(test_user.name)
+
+		opening_entry = create_opening_entry(pos_profile, test_user.name)
+		pos_invoice = make_paid_pos_invoice([("Cash", 50), (self.card_mode, 50)])
+		self.assertEqual(pos_invoice.change_amount, 10)
+
+		closing_entry = make_closing_entry_from_opening(opening_entry)
+		closing_entry.submit()
+		pos_invoice.reload()
+		sales_invoice = frappe.get_doc("Sales Invoice", pos_invoice.consolidated_invoice)
+
+		cash_entries = frappe.get_all(
+			"GL Entry",
+			filters={"voucher_no": sales_invoice.name, "account": "Cash - _TC", "is_cancelled": 0},
+			fields=["debit", "credit"],
+		)
+		self.assertEqual(sum(row.debit - row.credit for row in cash_entries), 90)
+		self.assertEqual(sales_invoice.outstanding_amount, 0)
+
+	@change_settings("Accounts Settings", {"post_change_gl_entries": 0})
+	def test_consolidation_keeps_change_of_general_mode_of_payment(self):
+		test_user, pos_profile = init_user_and_profile()
+		frappe.set_user("Administrator")
+		self.card_mode = f"_Test General Cash {frappe.generate_hash(length=8)}"
+		frappe.get_doc(
+			{
+				"doctype": "Mode of Payment",
+				"mode_of_payment": self.card_mode,
+				"type": "General",
+				"accounts": [{"company": "_Test Company", "default_account": "Cash - _TC"}],
+			}
+		).insert()
+		pos_profile.append("payments", {"mode_of_payment": self.card_mode})
+		pos_profile.save()
+		frappe.set_user(test_user.name)
+
+		opening_entry = create_opening_entry(pos_profile, test_user.name)
+		pos_invoice = make_paid_pos_invoice(
+			[(self.card_mode, 515)], account_for_change_amount="_Test Cash - _TC"
+		)
+		self.assertEqual((pos_invoice.grand_total, pos_invoice.change_amount), (90, 425))
+
+		closing_entry = make_closing_entry_from_opening(opening_entry)
+		expected = {row.mode_of_payment: row.expected_amount for row in closing_entry.payment_reconciliation}
+		self.assertEqual(expected[self.card_mode], 90)
+		closing_entry.submit()
+		pos_invoice.reload()
+		sales_invoice = frappe.get_doc("Sales Invoice", pos_invoice.consolidated_invoice)
+
+		self.assertEqual(sales_invoice.change_amount, 425)
+		self.assertEqual(get_net_by_account(sales_invoice.name, "Cash - _TC", "_Test Cash - _TC"), [90, 0])
+		self.assertEqual(sales_invoice.outstanding_amount, 0)
+
+	@change_settings("Accounts Settings", {"post_change_gl_entries": 0})
+	def test_change_is_taken_from_cash_row_when_change_account_differs(self):
+		test_user, pos_profile = init_user_and_profile()
+		opening_entry = create_opening_entry(pos_profile, test_user.name)
+		pos_invoice = make_paid_pos_invoice([("Cash", 100)], account_for_change_amount="_Test Cash - _TC")
+		self.assertEqual(pos_invoice.change_amount, 10)
+
+		closing_entry = make_closing_entry_from_opening(opening_entry)
+		closing_entry.submit()
+		pos_invoice.reload()
+		sales_invoice = frappe.get_doc("Sales Invoice", pos_invoice.consolidated_invoice)
+
+		self.assertEqual(get_net_by_account(sales_invoice.name, "Cash - _TC", "_Test Cash - _TC"), [90, 0])
+		self.assertEqual(sales_invoice.outstanding_amount, 0)
+
 	def test_closing_refuses_session_invoices_left_out(self):
 		test_user, pos_profile = init_user_and_profile()
 		opening_entry = create_opening_entry(pos_profile, test_user.name)
 		make_paid_pos_invoice([("Cash", 90)])
 
 		closing_entry = make_closing_entry_from_opening(opening_entry)
+		extend_period_end(closing_entry)
 		late_sale = make_paid_pos_invoice([("Cash", 90)])
 		self.assertRaises(frappe.ValidationError, closing_entry.submit)
 
@@ -485,6 +626,7 @@ class TestPOSClosingEntry(unittest.TestCase):
 		opening_entry = create_opening_entry(pos_profile, test_user.name)
 		make_paid_pos_invoice([("Cash", 90)])
 		closing_entry = make_closing_entry_from_opening(opening_entry)
+		extend_period_end(closing_entry)
 
 		consolidate = "erpnext.accounts.doctype.pos_closing_entry.pos_closing_entry.consolidate_pos_invoices"
 		with patch(consolidate):
@@ -615,6 +757,7 @@ class TestPOSClosingEntry(unittest.TestCase):
 		test_user, pos_profile = init_user_and_profile()
 		opening_entry = create_opening_entry(pos_profile, test_user.name)
 		closing_entry = make_closing_entry_from_opening(opening_entry)
+		extend_period_end(closing_entry)
 		late_sales = [make_paid_pos_invoice([("Cash", 90)]).name for _ in range(11)]
 
 		with self.assertRaises(frappe.ValidationError) as context:
@@ -623,6 +766,21 @@ class TestPOSClosingEntry(unittest.TestCase):
 		message = str(context.exception)
 		self.assertIn("and 1 more", message)
 		self.assertEqual(sum(name in message for name in late_sales), 10)
+
+	def test_closing_ignores_invoices_after_period_end(self):
+		test_user, pos_profile = init_user_and_profile()
+		opening_entry = create_opening_entry(pos_profile, test_user.name)
+		make_paid_pos_invoice([("Cash", 90)])
+		closing_entry = make_closing_entry_from_opening(opening_entry)
+		late_sale = make_paid_pos_invoice([("Cash", 90)])
+
+		closing_entry.submit()
+		late_sale.reload()
+		self.assertFalse(late_sale.consolidated_invoice)
+
+
+def extend_period_end(closing_entry):
+	closing_entry.period_end_date = frappe.utils.add_to_date(frappe.utils.now_datetime(), hours=1)
 
 
 MERGE_LOG_CLASS = "erpnext.accounts.doctype.pos_invoice_merge_log.pos_invoice_merge_log.POSInvoiceMergeLog"
@@ -701,3 +859,13 @@ def make_customers(count):
 		)
 		customers.append(customer)
 	return customers
+
+
+def get_net_by_account(voucher_no, *accounts):
+	"""Debit minus credit of each account on the voucher, in the order given."""
+	entries = frappe.get_all(
+		"GL Entry",
+		filters={"voucher_no": voucher_no, "account": ["in", accounts], "is_cancelled": 0},
+		fields=["account", "debit", "credit"],
+	)
+	return [sum(row.debit - row.credit for row in entries if row.account == account) for account in accounts]

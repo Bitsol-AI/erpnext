@@ -4,6 +4,7 @@
 import unittest
 
 import frappe
+from frappe.tests.utils import change_settings
 from frappe.utils import add_days, cstr, get_last_day, getdate, nowdate
 
 from erpnext.assets.doctype.asset.asset import get_asset_value_after_depreciation
@@ -24,6 +25,23 @@ class TestAssetValueAdjustment(unittest.TestCase):
 		create_asset_data()
 		frappe.db.set_value(
 			"Company", "_Test Company", "capital_work_in_progress_account", "CWIP Account - _TC"
+		)
+
+	def test_asset_must_be_submitted(self):
+		from erpnext.assets.doctype.asset.test_asset import create_asset
+
+		asset = create_asset(
+			calculate_depreciation=1,
+			available_for_use_date="2026-01-01",
+			purchase_date="2026-01-01",
+			depreciation_start_date="2026-12-31",
+		)
+		self.assertRaises(
+			frappe.ValidationError,
+			make_asset_value_adjustment,
+			asset=asset.name,
+			new_asset_value=50000,
+			date=nowdate(),
 		)
 
 	def test_current_asset_value(self):
@@ -73,6 +91,8 @@ class TestAssetValueAdjustment(unittest.TestCase):
 			},
 		)
 		asset_doc.submit()
+		# A salvage value without a percentage stays fixed on adjustment
+		asset_doc.finance_books[0].db_set("salvage_value_percentage", 0)
 
 		first_asset_depr_schedule = get_asset_depr_schedule_doc(asset_doc.name, "Active")
 		self.assertEqual(first_asset_depr_schedule.status, "Active")
@@ -230,6 +250,8 @@ class TestAssetValueAdjustment(unittest.TestCase):
 			},
 		)
 		asset_doc.submit()
+		# A salvage value without a percentage stays fixed on adjustment
+		asset_doc.finance_books[0].db_set("salvage_value_percentage", 0)
 
 		post_depreciation_entries(getdate("2023-08-21"))
 
@@ -365,7 +387,7 @@ class TestAssetValueAdjustment(unittest.TestCase):
 			asset=asset_doc.name,
 			current_asset_value=120000.0,
 			new_asset_value=50000.0,
-			date="2023-08-21",
+			date="2023-01-20",
 		)
 		adj_doc.submit()
 		difference_amount = adj_doc.new_asset_value - adj_doc.current_asset_value
@@ -418,7 +440,7 @@ class TestAssetValueAdjustment(unittest.TestCase):
 			asset=asset_doc.name,
 			current_asset_value=current_asset_value,
 			new_asset_value=40000,
-			date="2023-08-21",
+			date="2023-01-20",
 		)
 		adj_doc.submit()
 		difference_amount = adj_doc.new_asset_value - adj_doc.current_asset_value
@@ -433,16 +455,29 @@ class TestAssetValueAdjustment(unittest.TestCase):
 
 	def test_current_asset_value_is_recomputed_on_submit(self):
 		asset = create_asset_for_value_adjustment()
+		with change_settings("Accounts Settings", {"book_asset_depreciation_entry_automatically": 0}):
+			self.assertRaisesRegex(
+				frappe.ValidationError,
+				"Post the depreciation entries",
+				make_asset_value_adjustment,
+				asset=asset.name,
+				new_asset_value=30000,
+				date="2023-08-21",
+			)
+
 		adjustment = make_asset_value_adjustment(
-			asset=asset.name, current_asset_value=10000, new_asset_value=100000, date="2023-08-21"
+			asset=asset.name, current_asset_value=10000, new_asset_value=30000, date="2023-08-21"
 		)
-		self.assertEqual(adjustment.current_asset_value, 120000)
+		# January to July are due on the adjustment date, though none is posted yet
+		self.assertEqual(adjustment.current_asset_value, 50000)
 
 		post_depreciation_entries(getdate("2023-01-31"))
 		adjustment.submit()
 
-		self.assertEqual(adjustment.current_asset_value, 110000)
-		self.assertEqual(get_asset_value_after_depreciation(asset.name), 100000)
+		self.assertEqual(adjustment.current_asset_value, 50000)
+		self.assertEqual(get_asset_value_after_depreciation(asset.name), 30000)
+		schedule = get_asset_depr_schedule_doc(asset.name, "Active").depreciation_schedule
+		self.assertTrue(all(row.journal_entry for row in schedule if cstr(row.schedule_date) < "2023-08-21"))
 
 	def test_value_of_a_disposed_asset_cannot_be_adjusted(self):
 		asset = create_asset_for_value_adjustment()
@@ -510,6 +545,16 @@ class TestAssetValueAdjustment(unittest.TestCase):
 			asset=asset.name, finance_book="Test Finance Book 2", new_asset_value=100000, date="2023-02-15"
 		)
 		self.assertEqual(getdate(adjustment.date), getdate("2023-02-15"))
+
+		default_book_value = frappe.db.get_value("Asset", asset.name, "value_after_depreciation")
+		adjustment.submit()
+		self.assertEqual(
+			frappe.db.get_value("Asset", asset.name, "value_after_depreciation"), default_book_value
+		)
+		adjustment.cancel()
+		self.assertEqual(
+			frappe.db.get_value("Asset", asset.name, "value_after_depreciation"), default_book_value
+		)
 
 	def test_negative_new_asset_value_is_refused(self):
 		asset = create_asset_for_value_adjustment()

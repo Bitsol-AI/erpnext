@@ -125,7 +125,7 @@ def execute(filters=None):
 		sle.update({"in_qty": max(sle.actual_qty, 0), "out_qty": min(sle.actual_qty, 0)})
 
 		if sle.actual_qty < 0:
-			sle["in_out_rate"] = flt(sle.stock_value_difference / sle.actual_qty, precision)
+			sle["in_out_rate"] = flt(sle.stock_value_difference / sle.actual_qty)
 			sle["incoming_rate"] = 0
 
 		elif sle.voucher_type == "Stock Reconciliation" and sle.actual_qty < 0:
@@ -464,7 +464,7 @@ def get_qty_before_entry(entry):
 
 def get_stock_ledger_entries(filters, items):
 	from_date = get_datetime(filters.from_date + " 00:00:00")
-	to_date = get_datetime(filters.to_date + " 23:59:59")
+	to_date = get_datetime(filters.to_date + " 23:59:59.999999")
 
 	sle = frappe.qb.DocType("Stock Ledger Entry")
 	query = (

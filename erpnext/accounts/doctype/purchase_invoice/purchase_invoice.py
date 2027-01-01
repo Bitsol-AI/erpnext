@@ -8,7 +8,17 @@ import frappe
 from frappe import _, qb, throw
 from frappe.model.mapper import get_mapped_doc
 from frappe.query_builder.functions import Sum
-from frappe.utils import DateTimeLikeObject, cint, cstr, flt, formatdate, get_link_to_form, getdate, nowdate
+from frappe.utils import (
+	DateTimeLikeObject,
+	cint,
+	cstr,
+	flt,
+	fmt_money,
+	formatdate,
+	get_link_to_form,
+	getdate,
+	nowdate,
+)
 
 import erpnext
 from erpnext.accounts.deferred_revenue import validate_service_stop_date
@@ -38,8 +48,17 @@ from erpnext.accounts.utils import get_account_currency, get_fiscal_year, update
 from erpnext.assets.doctype.asset.asset import is_cwip_accounting_enabled
 from erpnext.assets.doctype.asset_category.asset_category import get_asset_category_account
 from erpnext.buying.utils import check_on_hold_or_closed_status
-from erpnext.controllers.accounts_controller import merge_taxes, validate_account_head
-from erpnext.controllers.buying_controller import BuyingController, get_stock_qty
+from erpnext.controllers.accounts_controller import (
+	merge_taxes,
+	validate_account_head,
+	validate_account_is_not_party_account,
+)
+from erpnext.controllers.buying_controller import (
+	BuyingController,
+	get_received_stock_qty_status_args,
+	get_stock_qty,
+	get_transit_amount,
+)
 from erpnext.controllers.mapper import get_qty_already_mapped
 from erpnext.projects.doctype.project.project import update_purchase_cost
 from erpnext.stock import get_warehouse_account_map
@@ -47,6 +66,7 @@ from erpnext.stock.doctype.purchase_receipt.purchase_receipt import (
 	get_billed_amount_against_po,
 	get_billed_amount_against_pr,
 	get_billed_amounts,
+	get_billed_qty_amount_against_purchase_receipt,
 	get_item_account_wise_additional_cost,
 	get_purchase_receipts_against_po_details,
 	set_amount_net_of_returns,
@@ -272,6 +292,7 @@ class PurchaseInvoice(BuyingController):
 		self.validate_posting_time()
 
 		super().validate()
+		self.reset_receipt_qty()
 
 		if not self.is_return:
 			self.po_required()
@@ -299,7 +320,20 @@ class PurchaseInvoice(BuyingController):
 		self.set_against_expense_account()
 		self.validate_write_off_account()
 		self.validate_write_off_cost_center()
-		self.validate_multiple_billing("Purchase Receipt", "pr_detail", "amount")
+		self.validate_write_off_amount()
+		if self.counts_as_receipt_billing():
+			buying_settings = frappe.get_cached_doc("Buying Settings")
+			if not buying_settings.set_landed_cost_based_on_purchase_invoice_rate:
+				self.validate_multiple_billing("Purchase Receipt", "pr_detail", "amount")
+			else:
+				self.validate_multiple_billing(
+					"Purchase Receipt",
+					"pr_detail",
+					"qty",
+					reference_field="received_qty"
+					if buying_settings.bill_for_rejected_quantity_in_purchase_invoice
+					else "qty",
+				)
 		self.set_status()
 		self.validate_purchase_receipt_if_update_stock()
 		self.validate_exchange_rate_with_purchase_receipt()
@@ -313,6 +347,19 @@ class PurchaseInvoice(BuyingController):
 
 		if self.on_hold:
 			self.validate_invoice_hold()
+
+	def reset_receipt_qty(self):
+		"""Clear qty left over from Update Stock once it is turned off, and keep a debit note's received qty
+		in step with its returned qty."""
+		if self.update_stock:
+			return
+
+		for row in self.items:
+			if not row.pr_detail:
+				row.received_qty = 0
+				row.rejected_qty = 0
+			elif self.is_return:
+				row.received_qty = flt(row.qty + row.rejected_qty, row.precision("received_qty"))
 
 	def set_percentage_received(self):
 		total_billed_qty = 0.0
@@ -539,11 +586,7 @@ class PurchaseInvoice(BuyingController):
 			}
 		)
 
-		if (
-			cint(frappe.db.get_single_value("Buying Settings", "maintain_same_rate"))
-			and not self.is_return
-			and not self.is_internal_supplier
-		):
+		if cint(frappe.db.get_single_value("Buying Settings", "maintain_same_rate")) and not self.is_return:
 			self.validate_rate_with_reference_doc(
 				[
 					["Purchase Order", "purchase_order", "po_detail"],
@@ -720,6 +763,7 @@ class PurchaseInvoice(BuyingController):
 	def validate_expense_account(self):
 		for item in self.get("items"):
 			validate_account_head(item.idx, item.expense_account, self.company, "Expense")
+			validate_account_is_not_party_account(item.idx, item.expense_account, _("Expense"))
 
 	def set_against_expense_account(self, force=False):
 		against_accounts = []
@@ -801,6 +845,18 @@ class PurchaseInvoice(BuyingController):
 		if not doc or doc.is_group or doc.company != self.company:
 			throw(_("Please enter a valid Write Off Cost Center"))
 
+	def validate_write_off_amount(self):
+		# Returns carry negative amounts, so compare sizes.
+		precision = self.precision("grand_total")
+		write_off_amount = abs(flt(self.write_off_amount, precision))
+		grand_total = abs(flt(self.get("rounded_total") or self.grand_total, precision))
+		if write_off_amount > grand_total:
+			throw(
+				_("Write Off Amount cannot be greater than {0}").format(
+					frappe.bold(fmt_money(grand_total, currency=self.currency))
+				)
+			)
+
 	def check_prev_docstatus(self):
 		for d in self.get("items"):
 			if d.purchase_order:
@@ -848,14 +904,14 @@ class PurchaseInvoice(BuyingController):
 					"target_parent_dt": "Material Request",
 					"target_parent_field": "per_received",
 					"target_ref_field": "stock_qty",
-					"source_field": "stock_qty",
+					**get_received_stock_qty_status_args(),
 					"second_source_dt": "Purchase Receipt Item",
-					"second_source_field": "stock_qty",
+					"second_source_field": "qty * conversion_factor",
 					"second_join_field": "material_request_item",
 					"extra_cond": """ and exists(select name from `tabPurchase Invoice`
 					where name=`tabPurchase Invoice Item`.parent and update_stock = 1)""",
 					"percent_join_field": "material_request",
-					"validate_qty": False,
+					"validate_overflow": False,
 				}
 			)
 			if cint(self.is_return):
@@ -1179,9 +1235,15 @@ class PurchaseInvoice(BuyingController):
 							)
 						)
 
-						credit_amount = item.base_net_amount
-						if self.is_internal_supplier and item.valuation_rate:
-							credit_amount = flt(item.valuation_rate * item.stock_qty)
+						rejected_amount = self.make_rejected_warehouse_gl_entry(
+							gl_entries, item, voucher_wise_stock_value, warehouse_account
+						)
+						credit_amount = self.get_transit_stock_value(item, voucher_wise_stock_value)
+						if credit_amount is None:
+							credit_amount = item.base_net_amount
+							if self.is_internal_supplier and item.valuation_rate:
+								credit_amount = flt(item.valuation_rate * item.stock_qty)
+							credit_amount += rejected_amount
 
 						# Intentionally passed negative debit amount to avoid incorrect GL Entry validation
 						gl_entries.append(
@@ -1219,6 +1281,10 @@ class PurchaseInvoice(BuyingController):
 							)
 
 					else:
+						self.make_rejected_warehouse_gl_entry(
+							gl_entries, item, voucher_wise_stock_value, warehouse_account
+						)
+
 						if not self.is_internal_transfer():
 							gl_entries.append(
 								self.get_gl_dict(
@@ -1504,6 +1570,62 @@ class PurchaseInvoice(BuyingController):
 				},
 			)
 
+	def make_rejected_warehouse_gl_entry(
+		self, gl_entries, item, voucher_wise_stock_value, warehouse_account
+	) -> float:
+		"""Book the material the invoice moved into the rejected warehouse.
+
+		An internal transfer carries the value credited out of the in-transit warehouse along with
+		the accepted material, so the entry against it is that warehouse, and the caller credits it
+		for both. On an ordinary invoice the supplier entry already holds the cost.
+		"""
+		if not (item.rejected_warehouse and flt(item.rejected_qty)):
+			return 0.0
+
+		transfers_rejected_material = self.is_internal_transfer()
+
+		rejected_amount = flt(
+			voucher_wise_stock_value.get((item.name, item.rejected_warehouse)),
+			item.precision("base_net_amount"),
+		)
+		if not rejected_amount:
+			return 0.0
+
+		rejected_account = warehouse_account[item.rejected_warehouse]
+		gl_entries.append(
+			self.get_gl_dict(
+				{
+					"account": rejected_account["account"],
+					"against": item.expense_account if transfers_rejected_material else self.supplier,
+					"cost_center": item.cost_center,
+					"project": item.project or self.project,
+					"remarks": self.get("remarks") or _("Accounting Entry for Stock"),
+					"debit": rejected_amount,
+					"debit_in_transaction_currency": flt(
+						rejected_amount / self.conversion_rate, item.precision("net_amount")
+					),
+				},
+				rejected_account["account_currency"],
+				item=item,
+			)
+		)
+
+		return rejected_amount if transfers_rejected_material else 0.0
+
+	def get_transit_stock_value(self, item, voucher_wise_stock_value) -> float | None:
+		"""Stock value an internal transfer took out of the in-transit warehouse, negative for a return.
+
+		None when the rejected material stays in transit, as its stock value cannot be told apart then.
+		"""
+		if not (item.from_warehouse and self.is_internal_transfer()):
+			return None
+
+		if item.rejected_warehouse == item.from_warehouse:
+			return None
+
+		stock_value = voucher_wise_stock_value.get((item.name, item.from_warehouse))
+		return None if stock_value is None else -flt(stock_value)
+
 	def make_stock_adjustment_entry(self, gl_entries, item, voucher_wise_stock_value, account_currency):
 		net_amt_precision = item.precision("base_net_amount")
 
@@ -1512,17 +1634,42 @@ class PurchaseInvoice(BuyingController):
 			net_amt_precision,
 		)
 
-		if self.is_return and self.update_stock and (self.is_internal_supplier or not self.return_against):
+		transit_stock_value = self.get_transit_stock_value(item, voucher_wise_stock_value)
+		if transit_stock_value is not None:
+			# The accepted and rejected warehouses together take what left transit, plus the landed
+			# cost; round each part as it is posted so the entries balance.
+			rejected_stock_value = voucher_wise_stock_value.get((item.name, item.rejected_warehouse))
+			warehouse_debit_amount = flt(
+				flt(transit_stock_value, net_amt_precision)
+				- flt(rejected_stock_value, net_amt_precision)
+				+ flt(item.landed_cost_voucher_amount),
+				net_amt_precision,
+			)
+
+		if (
+			transit_stock_value is None
+			and self.is_return
+			and self.update_stock
+			and (self.is_internal_supplier or not self.return_against)
+		):
 			net_rate = item.base_net_amount
-			if item.sales_incoming_rate:  # for internal transfer
-				net_rate = item.qty * item.sales_incoming_rate
+			if item.sales_incoming_rate:
+				# Material of a transfer goes back at the rate it came in with, the rejected
+				# material along with the accepted.
+				net_rate = get_transit_amount(item, item.qty) + get_transit_amount(item, item.rejected_qty)
 
 			stock_amount = net_rate + item.item_tax_amount + flt(item.landed_cost_voucher_amount)
 			warehouse_debit_amount = flt(
 				voucher_wise_stock_value.get((item.name, item.warehouse)), net_amt_precision
 			)
 
-			if flt(stock_amount, net_amt_precision) != flt(warehouse_debit_amount, net_amt_precision):
+			# The rejected warehouse carries the rest of what the invoice paid for, and is booked
+			# by its own entry, so it is not a variance.
+			returned_stock_value = warehouse_debit_amount + flt(
+				voucher_wise_stock_value.get((item.name, item.rejected_warehouse)), net_amt_precision
+			)
+
+			if flt(stock_amount, net_amt_precision) != flt(returned_stock_value, net_amt_precision):
 				stock_asset_rbnb = (
 					self.get_company_default("asset_received_but_not_billed", ignore_validation=True)
 					if item.is_fixed_asset
@@ -1537,7 +1684,7 @@ class PurchaseInvoice(BuyingController):
 					self.get_company_default("default_expense_account", ignore_validation=True)
 					or fallback_account
 				)
-				stock_adjustment_amt = stock_amount - warehouse_debit_amount
+				stock_adjustment_amt = stock_amount - returned_stock_value
 
 				gl_entries.append(
 					self.get_gl_dict(
@@ -1557,7 +1704,7 @@ class PurchaseInvoice(BuyingController):
 
 		elif (
 			self.update_stock
-			and voucher_wise_stock_value.get((item.name, item.warehouse))
+			and (transit_stock_value is not None or voucher_wise_stock_value.get((item.name, item.warehouse)))
 			and warehouse_debit_amount
 			!= flt(voucher_wise_stock_value.get((item.name, item.warehouse)), net_amt_precision)
 		):
@@ -1885,6 +2032,9 @@ class PurchaseInvoice(BuyingController):
 
 	def on_cancel(self):
 		check_if_return_invoice_linked_with_payment_entry(self)
+		if self.is_return and self.is_internal_supplier:
+			# cancelling a return gives its qty back to the invoice it returned
+			self.validate_internal_transfer_qty()
 
 		super().on_cancel()
 
@@ -1984,7 +2134,9 @@ class PurchaseInvoice(BuyingController):
 		updated_pr = []
 		po_details = []
 
-		pr_details_billed_amt = self.get_pr_details_billed_amt()
+		pr_details_billed_amt = get_billed_amount_against_pr(
+			[d.pr_detail for d in self.get("items") if d.pr_detail]
+		)
 
 		for d in self.get("items"):
 			if d.pr_detail:
@@ -2006,31 +2158,64 @@ class PurchaseInvoice(BuyingController):
 			"Buying Settings", "set_landed_cost_based_on_purchase_invoice_rate"
 		)
 
-		for pr in set(updated_pr):
-			from erpnext.stock.doctype.purchase_receipt.purchase_receipt import update_billing_percentage
+		from erpnext.stock.doctype.purchase_receipt.purchase_receipt import (
+			update_billing_percentage,
+			update_landed_cost_of_returned_receipts,
+		)
 
+		for pr in set(updated_pr):
 			pr_doc = frappe.get_doc("Purchase Receipt", pr)
 			update_billing_percentage(
 				pr_doc, update_modified=update_modified, adjust_incoming_rate=adjust_incoming_rate
 			)
 
-	def get_pr_details_billed_amt(self):
-		# Get billed amount based on purchase receipt item reference (pr_detail) in purchase invoice
+		if adjust_incoming_rate:
+			self.update_billing_status_in_receipts_on_po_lines(set(updated_pr), update_modified)
 
-		pr_details_billed_amt = {}
-		pr_details = [d.get("pr_detail") for d in self.get("items") if d.get("pr_detail")]
-		if pr_details:
-			doctype = frappe.qb.DocType("Purchase Invoice Item")
-			query = (
-				frappe.qb.from_(doctype)
-				.select(doctype.pr_detail, Sum(doctype.amount))
-				.where(doctype.pr_detail.isin(pr_details) & doctype.docstatus == 1)
-				.groupby(doctype.pr_detail)
+		update_landed_cost_of_returned_receipts(set(updated_pr), update_modified)
+
+	def update_billing_status_in_receipts_on_po_lines(self, updated_pr: set, update_modified: bool) -> None:
+		"""Order invoices are spread over every receipt on the line, so billing by qty can shift on any of them."""
+		from erpnext.stock.doctype.purchase_receipt.purchase_receipt import update_billing_percentage
+
+		po_details = list({d.po_detail for d in self.get("items") if d.po_detail})
+		if not po_details:
+			return
+
+		receipts = {pr_item.parent for pr_item in get_purchase_receipts_against_po_details(po_details)}
+		for pr in receipts - updated_pr:
+			pr_doc = frappe.get_lazy_doc("Purchase Receipt", pr)
+			update_billing_percentage(pr_doc, update_modified=update_modified)
+
+	def counts_as_receipt_billing(self) -> bool:
+		"""Debit notes count as billing only with Update Billed Amount in Purchase Receipt, or when made from a Purchase Return."""
+		return (
+			not self.is_return
+			or self.update_billed_amount_in_purchase_receipt
+			or self.has_purchase_return_reference()
+		)
+
+	def has_purchase_return_reference(self) -> bool:
+		"""A debit note made from a Purchase Return is capped by it whatever its billing flag."""
+		pr_details = [d.pr_detail for d in self.items if d.pr_detail]
+		return bool(
+			self.is_return
+			and pr_details
+			and frappe.db.exists(
+				"Purchase Receipt Item", {"name": ("in", pr_details), "received_qty": ("<", 0)}
 			)
+		)
 
-			pr_details_billed_amt = frappe._dict(query.run(as_list=1))
+	def get_already_billed_amount(self, reference_names, item_ref_dn, based_on):
+		"""Debit notes that do not update the receipt are left out, except against a Purchase Return.
+		Qty billing counts each receipt row's invoiced qty the way the receipt's billing status does."""
+		billing_only = not self.has_purchase_return_reference()
+		if based_on != "qty":
+			billing_flag = "update_billed_amount_in_purchase_receipt" if billing_only else None
+			return super().get_already_billed_amount(reference_names, item_ref_dn, based_on, billing_flag)
 
-		return pr_details_billed_amt
+		billed = get_billed_qty_amount_against_purchase_receipt(reference_names, billing_only=billing_only)
+		return frappe._dict((pr_detail, row["qty"]) for pr_detail, row in billed.items())
 
 	def on_recurring(self, reference_doc, auto_repeat_doc):
 		self.due_date = None

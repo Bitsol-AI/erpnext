@@ -13,7 +13,9 @@ frappe.ui.form.on("Stock Entry", {
 			if (!doc.s_warehouse) {
 				return "blue";
 			} else {
-				return doc.qty <= doc.actual_qty ? "green" : "orange";
+				return flt(doc.transfer_qty, precision("transfer_qty", doc)) <= doc.actual_qty
+					? "green"
+					: "orange";
 			}
 		});
 
@@ -611,6 +613,13 @@ frappe.ui.form.on("Stock Entry", {
 		const item = locals[cdt][cdn];
 		item.transfer_qty = flt(item.qty) * flt(item.conversion_factor);
 
+		// on a receipt the user gives the rate, as the server keeps it
+		const has_receipt_rate = frm.doc.purpose == "Material Receipt" && flt(item.basic_rate);
+		if (item.set_basic_rate_manually || has_receipt_rate) {
+			frm.events.calculate_basic_amount(frm, item);
+			return;
+		}
+
 		let args = {
 			item_code: item.item_code,
 			posting_date: frm.doc.posting_date,
@@ -636,6 +645,13 @@ frappe.ui.form.on("Stock Entry", {
 					args: args,
 				},
 				callback: function (r) {
+					if (
+						item.item_code !== args.item_code ||
+						(cstr(item.s_warehouse) || cstr(item.t_warehouse)) !== args.warehouse
+					)
+						return;
+
+					item.__fetched_basic_rate = flt(r.message);
 					frappe.model.set_value(cdt, cdn, "basic_rate", r.message || 0.0);
 					frm.events.calculate_basic_amount(frm, item);
 				},
@@ -643,23 +659,17 @@ frappe.ui.form.on("Stock Entry", {
 		}
 	},
 
-	set_rate_and_fg_qty: function (frm, cdt, cdn) {
-		frm.events.set_basic_rate(frm, cdt, cdn);
-		let item = frappe.get_doc(cdt, cdn);
-		if (item.is_finished_item) {
-			frm.events.set_fg_completed_qty(frm);
-		}
-	},
-
 	get_warehouse_details: function (frm, cdt, cdn) {
 		var child = locals[cdt][cdn];
 		if (!child.bom_no) {
+			const item_code = child.item_code;
+			const warehouse = cstr(child.s_warehouse) || cstr(child.t_warehouse);
 			frappe.call({
 				method: "erpnext.stock.doctype.stock_entry.stock_entry.get_warehouse_details",
 				args: {
 					args: {
-						item_code: child.item_code,
-						warehouse: cstr(child.s_warehouse) || cstr(child.t_warehouse),
+						item_code: item_code,
+						warehouse: warehouse,
 						transfer_qty: child.transfer_qty,
 						serial_and_batch_bundle: child.serial_and_batch_bundle,
 						qty: child.s_warehouse ? -1 * child.transfer_qty : child.transfer_qty,
@@ -672,10 +682,19 @@ frappe.ui.form.on("Stock Entry", {
 					},
 				},
 				callback: function (r) {
+					if (
+						child.item_code !== item_code ||
+						(cstr(child.s_warehouse) || cstr(child.t_warehouse)) !== warehouse
+					)
+						return;
+
 					if (!r.exc) {
 						let fields = ["actual_qty", "basic_rate"];
-						if (frm.doc.purpose == "Material Receipt") {
+						// keep a receipt rate the user typed, refresh one the form fetched
+						if (frm.doc.purpose == "Material Receipt" && !is_fetched_basic_rate(child)) {
 							fields = ["actual_qty"];
+						} else {
+							child.__fetched_basic_rate = flt(r.message.basic_rate);
 						}
 
 						fields.forEach((field) => {
@@ -905,28 +924,9 @@ frappe.ui.form.on("Stock Entry", {
 			refresh_field("process_loss_qty");
 		}
 	},
-
-	set_fg_completed_qty(frm) {
-		let fg_completed_qty = 0;
-
-		frm.doc.items.forEach((item) => {
-			if (item.is_finished_item) {
-				fg_completed_qty += flt(item.transfer_qty);
-			}
-		});
-
-		frm.doc.fg_completed_qty = fg_completed_qty;
-		frm.refresh_field("fg_completed_qty");
-	},
 });
 
 frappe.ui.form.on("Stock Entry Detail", {
-	items_add(frm, cdt, cdn) {
-		let item = frappe.get_doc(cdt, cdn);
-		if (item.is_finished_item) {
-			frm.events.set_fg_completed_qty(frm);
-		}
-	},
 	set_basic_rate_manually(frm, cdt, cdn) {
 		let row = locals[cdt][cdn];
 		frm.fields_dict.items.grid.update_docfield_property(
@@ -937,11 +937,19 @@ frappe.ui.form.on("Stock Entry Detail", {
 	},
 
 	qty(frm, cdt, cdn) {
-		frm.events.set_rate_and_fg_qty(frm, cdt, cdn);
+		const item = locals[cdt][cdn];
+		if (item.s_warehouse) {
+			frm.events.set_basic_rate(frm, cdt, cdn);
+			return;
+		}
+
+		item.transfer_qty = flt(item.qty) * flt(item.conversion_factor);
+		frm.events.calculate_basic_amount(frm, item);
+		refresh_field("items");
 	},
 
 	conversion_factor(frm, cdt, cdn) {
-		frm.events.set_rate_and_fg_qty(frm, cdt, cdn);
+		frm.events.set_basic_rate(frm, cdt, cdn);
 	},
 
 	s_warehouse(frm, cdt, cdn) {
@@ -960,6 +968,10 @@ frappe.ui.form.on("Stock Entry Detail", {
 
 	basic_rate(frm, cdt, cdn) {
 		var item = locals[cdt][cdn];
+		// a rate the user types stays typed, even if it matches the fetched one later
+		if (flt(item.basic_rate) !== flt(item.__fetched_basic_rate)) {
+			item.__fetched_basic_rate = 0;
+		}
 		frm.events.calculate_basic_amount(frm, item);
 	},
 
@@ -984,8 +996,10 @@ frappe.ui.form.on("Stock Entry Detail", {
 
 	item_code(frm, cdt, cdn) {
 		var d = locals[cdt][cdn];
-		// since some items may not have image, so empty the image field to avoid setting the image of previous item
+		// empty the fields the new item may not set, so the previous item's values do not stick
 		d.image = "";
+		d.basic_rate = 0;
+		frm.events.calculate_basic_amount(frm, d);
 
 		if (d.item_code) {
 			var args = {
@@ -1011,6 +1025,7 @@ frappe.ui.form.on("Stock Entry Detail", {
 				callback: function (r) {
 					if (r.message) {
 						var d = locals[cdt][cdn];
+						d.__fetched_basic_rate = flt(r.message.basic_rate);
 						$.each(r.message, function (k, v) {
 							if (v) {
 								// set_value trigger barcode function and barcode set qty to 1 in stock_controller.js, to avoid this set value manually instead of set value.
@@ -1074,6 +1089,10 @@ frappe.ui.form.on("Stock Entry Detail", {
 	},
 });
 
+var is_fetched_basic_rate = function (item) {
+	return !flt(item.basic_rate) || flt(item.basic_rate) === flt(item.__fetched_basic_rate);
+};
+
 var validate_sample_quantity = function (frm, cdt, cdn) {
 	var d = locals[cdt][cdn];
 	if (d.sample_quantity && frm.doc.purpose == "Material Receipt") {
@@ -1092,10 +1111,24 @@ var validate_sample_quantity = function (frm, cdt, cdn) {
 	}
 };
 
+// child handlers run on every parent form, the total is only on Stock Entry
+const update_total_additional_costs = (frm) => {
+	if (frm.doctype === "Stock Entry") {
+		frm.events.calculate_total_additional_costs(frm);
+	}
+};
+
 frappe.ui.form.on("Landed Cost Taxes and Charges", {
 	amount: function (frm, cdt, cdn) {
 		frm.events.set_base_amount(frm, cdt, cdn);
 	},
+
+	base_amount: update_total_additional_costs,
+	// duplicated rows keep their amounts
+	additional_costs_add: update_total_additional_costs,
+	additional_costs_remove: update_total_additional_costs,
+	// "Delete all rows" only fires this
+	additional_costs_delete: update_total_additional_costs,
 
 	expense_account: function (frm, cdt, cdn) {
 		frm.events.set_account_currency(frm, cdt, cdn);
@@ -1320,7 +1353,7 @@ erpnext.stock.StockEntry = class StockEntry extends erpnext.stock.StockControlle
 
 			erpnext.accounts.dimensions.update_dimension(this.frm, this.frm.doctype);
 
-			if (!this.frm.doc.__onload?.load_after_mapping) {
+			if (!this.frm.doc.__onload?.load_after_mapping && frappe.model.can_read("Company")) {
 				this.set_default_account("cost_center", "cost_center");
 			}
 
@@ -1407,6 +1440,7 @@ erpnext.stock.StockEntry = class StockEntry extends erpnext.stock.StockControlle
 			args: {
 				work_order: me.frm.doc.work_order,
 				company: me.frm.doc.company,
+				purpose: me.frm.doc.purpose,
 			},
 			callback: function (r) {
 				if (!r.exc) {
@@ -1462,8 +1496,11 @@ erpnext.stock.StockEntry = class StockEntry extends erpnext.stock.StockControlle
 			this.frm.script_manager.copy_from_first_row("items", row, ["expense_account", "cost_center"]);
 		}
 
-		if (this.frm.doc.from_warehouse) row.s_warehouse = this.frm.doc.from_warehouse;
-		if (this.frm.doc.to_warehouse) row.t_warehouse = this.frm.doc.to_warehouse;
+		// a duplicated row keeps its own warehouses; defaults can fill stock_uom, never item_name
+		if (!row.item_name) {
+			if (this.frm.doc.from_warehouse) row.s_warehouse = this.frm.doc.from_warehouse;
+			if (this.frm.doc.to_warehouse) row.t_warehouse = this.frm.doc.to_warehouse;
+		}
 
 		if (cint(frappe.user_defaults?.use_serial_batch_fields)) {
 			frappe.model.set_value(row.doctype, row.name, "use_serial_batch_fields", 1);

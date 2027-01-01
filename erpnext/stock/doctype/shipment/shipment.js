@@ -49,22 +49,12 @@ frappe.ui.form.on("Shipment", {
 			return frm.events.contact_query(frm, frm.doc.pickup_from_type, frm.doc[pickup_from]);
 		});
 		frm.set_query("delivery_note", "shipment_delivery_note", function () {
-			let customer = "";
-			if (frm.doc.delivery_to_type == "Customer") {
-				customer = frm.doc.delivery_customer;
-			}
-			if (frm.doc.delivery_to_type == "Company") {
-				customer = frm.doc.delivery_company;
-			}
-			if (customer) {
-				return {
-					filters: {
-						customer: customer,
-						docstatus: 1,
-						status: ["not in", ["Cancelled"]],
-					},
-				};
-			}
+			return {
+				filters: {
+					docstatus: 1,
+					status: ["not in", ["Cancelled"]],
+				},
+			};
 		});
 	},
 	refresh: function () {
@@ -283,11 +273,10 @@ frappe.ui.form.on("Shipment", {
 		}
 	},
 	set_company_contact: function (frm, delivery_type) {
-		frappe.db.get_value(
-			"User",
-			{ name: frappe.session.user },
-			["full_name", "email", "phone", "mobile_no"],
-			(r) => {
+		frappe.call({
+			method: "erpnext.stock.doctype.shipment.shipment.get_company_contact",
+			args: { user: frappe.session.user },
+			callback: ({ message: r }) => {
 				if (!(r.full_name && r.email && (r.phone || r.mobile_no))) {
 					if (delivery_type == "Delivery") {
 						frm.set_value("delivery_company", "");
@@ -324,8 +313,8 @@ frappe.ui.form.on("Shipment", {
 						frm.set_value("pickup_contact_email", r.email);
 					}
 				}
-			}
-		);
+			},
+		});
 		frm.set_value("pickup_contact_person", frappe.session.user);
 	},
 	pickup_company: function (frm) {

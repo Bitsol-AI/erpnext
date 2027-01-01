@@ -3,11 +3,13 @@
 
 
 import json
+from collections import defaultdict
 
 import frappe
 from frappe import _, throw
 from frappe.desk.notifications import clear_doctype_notifications
 from frappe.model.mapper import get_mapped_doc
+from frappe.query_builder import Case
 from frappe.query_builder.functions import Abs, CombineDatetime, IfNull, Sum
 from frappe.utils import cint, flt, get_datetime, getdate, nowdate
 from pypika import functions as fn
@@ -17,7 +19,11 @@ from erpnext.accounts.utils import get_account_currency
 from erpnext.assets.doctype.asset.asset import get_asset_account, is_cwip_accounting_enabled
 from erpnext.buying.utils import check_on_hold_or_closed_status
 from erpnext.controllers.accounts_controller import merge_taxes
-from erpnext.controllers.buying_controller import BuyingController
+from erpnext.controllers.buying_controller import (
+	BuyingController,
+	get_received_stock_qty_status_args,
+	get_returned_stock_qty_status_args,
+)
 from erpnext.controllers.mapper import get_qty_already_mapped
 from erpnext.stock.doctype.delivery_note.delivery_note import make_inter_company_transaction
 from erpnext.stock.serial_batch_bundle import (
@@ -189,14 +195,14 @@ class PurchaseReceipt(BuyingController):
 				"target_parent_dt": "Material Request",
 				"target_parent_field": "per_received",
 				"target_ref_field": "stock_qty",
-				"source_field": "stock_qty",
+				**get_received_stock_qty_status_args(),
 				"second_source_dt": "Purchase Invoice Item",
-				"second_source_field": "stock_qty",
+				"second_source_field": "qty * conversion_factor",
 				"second_join_field": "material_request_item",
 				"second_source_extra_cond": """ and exists(select name from `tabPurchase Invoice`
 				where name=`tabPurchase Invoice Item`.parent and update_stock = 1)""",
 				"percent_join_field": "material_request",
-				"validate_qty": False,
+				"validate_overflow": False,
 			},
 			{
 				"source_dt": "Purchase Receipt Item",
@@ -263,7 +269,7 @@ class PurchaseReceipt(BuyingController):
 				"target_parent_dt": "Purchase Receipt",
 				"target_parent_field": "per_returned",
 				"target_ref_field": "received_stock_qty",
-				"source_field": "-1 * received_stock_qty",
+				**get_returned_stock_qty_status_args(),
 				"percent_join_field_parent": "return_against",
 			},
 		]
@@ -272,7 +278,9 @@ class PurchaseReceipt(BuyingController):
 		from erpnext.stock.doctype.putaway_rule.putaway_rule import _apply_putaway_rule
 
 		if self.get("items") and self.apply_putaway_rule and not self.get("is_return"):
-			_apply_putaway_rule(self.doctype, self.get("items"), self.company)
+			_apply_putaway_rule(
+				self.doctype, self.get("items"), self.company, on_submit=self._action == "submit"
+			)
 
 	def validate(self):
 		self.validate_posting_time()
@@ -347,11 +355,7 @@ class PurchaseReceipt(BuyingController):
 			}
 		)
 
-		if (
-			cint(frappe.db.get_single_value("Buying Settings", "maintain_same_rate"))
-			and not self.is_return
-			and not self.is_internal_supplier
-		):
+		if cint(frappe.db.get_single_value("Buying Settings", "maintain_same_rate")) and not self.is_return:
 			self.validate_rate_with_reference_doc(
 				[["Purchase Order", "purchase_order", "purchase_order_item"]]
 			)
@@ -473,6 +477,14 @@ class PurchaseReceipt(BuyingController):
 			frappe.db.get_single_value("Buying Settings", "set_valuation_rate_for_rejected_materials")
 		)
 
+	def has_booked_rejected_material(self, item) -> bool:
+		"""Rejected material gets its own stock entry when it is valued and leaves the in-transit
+		warehouse. Rejected material that stays in transit did not move."""
+		if not (flt(item.rejected_qty) and self.is_rejected_material_valued()):
+			return False
+
+		return not (item.from_warehouse and item.rejected_warehouse == item.from_warehouse)
+
 	def make_item_gl_entries(self, gl_entries, warehouse_account=None):
 		from erpnext.accounts.doctype.purchase_invoice.purchase_invoice import (
 			get_purchase_document_details,
@@ -483,6 +495,7 @@ class PurchaseReceipt(BuyingController):
 		)
 
 		exchange_rate_map, net_rate_map = get_purchase_document_details(self)
+		rows_at_invoice_rate = get_rows_at_invoice_rate(self, net_rate_map)
 
 		def validate_account(account_type):
 			frappe.throw(_("{0} account not found while submitting purchase receipt").format(account_type))
@@ -510,6 +523,7 @@ class PurchaseReceipt(BuyingController):
 			if (
 				self.get("is_return")
 				and item.return_qty_from_rejected_warehouse
+				and not self.is_internal_transfer()
 				and not frappe.db.get_single_value(
 					"Buying Settings", "set_valuation_rate_for_rejected_materials"
 				)
@@ -531,7 +545,19 @@ class PurchaseReceipt(BuyingController):
 
 			outgoing_amount = item.base_net_amount
 			if self.is_internal_transfer() and item.valuation_rate:
-				outgoing_amount = abs(get_stock_value_difference(self.name, item.name, item.from_warehouse))
+				outgoing_amount = -1 * flt(
+					get_stock_value_difference(self.name, item.name, item.from_warehouse)
+				)
+				credit_amount = outgoing_amount
+			elif (
+				self.get("is_return")
+				and item.return_qty_from_rejected_warehouse
+				and not self.is_internal_transfer()
+				and item.purchase_receipt_item
+				and flt(frappe.db.get_value("Purchase Receipt Item", item.purchase_receipt_item, "qty"))
+			):
+				# A receipt with accepted qty credited its rejected stock qty at the net rate, without charges.
+				outgoing_amount = flt(item.stock_qty) * flt(item.base_net_rate) / flt(item.conversion_factor)
 				credit_amount = outgoing_amount
 
 			if (
@@ -541,6 +567,9 @@ class PurchaseReceipt(BuyingController):
 				and frappe.db.get_single_value("Buying Settings", "set_valuation_rate_for_rejected_materials")
 			):
 				outgoing_amount += get_stock_value_difference(self.name, item.name, item.rejected_warehouse)
+				if not flt(item.qty):
+					# Valuation charges are in the rejected stock value; the tax accounts are credited for them.
+					outgoing_amount -= flt(item.item_tax_amount)
 				credit_amount = outgoing_amount
 
 			if credit_amount:
@@ -566,10 +595,13 @@ class PurchaseReceipt(BuyingController):
 					if (
 						exchange_rate_map[item.purchase_invoice]
 						and self.conversion_rate != exchange_rate_map[item.purchase_invoice]
-						and item.net_rate == net_rate_map[item.purchase_invoice_item]
+						and item.name in rows_at_invoice_rate
 					):
-						discrepancy_caused_by_exchange_rate_difference = (item.qty * item.net_rate) * (
-							exchange_rate_map[item.purchase_invoice] - self.conversion_rate
+						discrepancy_caused_by_exchange_rate_difference = flt(
+							item.qty
+							* item.net_rate
+							* (exchange_rate_map[item.purchase_invoice] - self.conversion_rate),
+							item.precision("base_net_amount"),
 						)
 
 						self.add_gl_entry(
@@ -580,7 +612,6 @@ class PurchaseReceipt(BuyingController):
 							credit=discrepancy_caused_by_exchange_rate_difference,
 							remarks=remarks,
 							against_account=self.supplier,
-							debit_in_account_currency=-1 * discrepancy_caused_by_exchange_rate_difference,
 							account_currency=account_currency,
 							project=item.project,
 							item=item,
@@ -594,7 +625,6 @@ class PurchaseReceipt(BuyingController):
 							credit=0.0,
 							remarks=remarks,
 							against_account=self.supplier,
-							debit_in_account_currency=-1 * discrepancy_caused_by_exchange_rate_difference,
 							account_currency=account_currency,
 							project=item.project,
 							item=item,
@@ -680,7 +710,7 @@ class PurchaseReceipt(BuyingController):
 				valuation_amount_as_per_doc - flt(stock_value_diff), item.precision("base_net_amount")
 			)
 
-			if item.get("rejected_qty") and self.is_rejected_material_valued():
+			if self.has_booked_rejected_material(item):
 				rejected_item_cost = get_stock_value_difference(self.name, item.name, item.rejected_warehouse)
 				divisional_loss -= rejected_item_cost
 
@@ -786,7 +816,7 @@ class PurchaseReceipt(BuyingController):
 				make_sub_contracting_gl_entries(d)
 				make_divisional_loss_gl_entry(d, outgoing_amount)
 			elif (d.warehouse and d.qty and d.warehouse not in warehouse_with_no_account) or (
-				not frappe.db.get_single_value("Buying Settings", "set_valuation_rate_for_rejected_materials")
+				not self.is_rejected_material_valued()
 				and d.rejected_warehouse
 				and d.rejected_warehouse not in warehouse_with_no_account
 			):
@@ -796,7 +826,7 @@ class PurchaseReceipt(BuyingController):
 				self.update_assets(d, d.valuation_rate)
 
 			# a non-stock item puts no rejected qty in stock
-			if d.rejected_qty and d.item_code in stock_items and self.is_rejected_material_valued():
+			if d.item_code in stock_items and self.has_booked_rejected_material(d):
 				stock_asset_rbnb = (
 					self.get_company_default("asset_received_but_not_billed")
 					if d.is_fixed_asset
@@ -925,6 +955,9 @@ class PurchaseReceipt(BuyingController):
 			pr_doc = self if (pr == self.name) else frappe.get_doc("Purchase Receipt", pr)
 			update_billing_percentage(pr_doc, update_modified=update_modified)
 
+		if self.is_return:
+			update_landed_cost_of_returned_receipts([self.name], update_modified)
+
 	def reserve_stock_for_sales_order(self):
 		if (
 			self.is_return
@@ -982,7 +1015,28 @@ class PurchaseReceipt(BuyingController):
 		).run()
 
 
+def get_rows_at_invoice_rate(doc, net_rate_map: dict) -> set:
+	"""Rows received at the Purchase Invoice net rate; a return row follows its original row."""
+	if not doc.is_return:
+		return {row.name for row in doc.items if row.net_rate == net_rate_map.get(row.purchase_invoice_item)}
+
+	receipt_item = frappe.qb.DocType("Purchase Receipt Item")
+	invoice_item = frappe.qb.DocType("Purchase Invoice Item")
+	original_rows = (
+		frappe.qb.from_(receipt_item)
+		.join(invoice_item)
+		.on(invoice_item.name == receipt_item.purchase_invoice_item)
+		.select(receipt_item.name)
+		.where(receipt_item.name.isin([row.purchase_receipt_item for row in doc.items]))
+		.where(receipt_item.net_rate == invoice_item.net_rate)
+		.run(pluck=True)
+	)
+	return {row.name for row in doc.items if row.purchase_receipt_item in original_rows}
+
+
 def get_stock_value_difference(voucher_no, voucher_detail_no, warehouse):
+	"""Stock value the row moved in the warehouse. A row can have two entries in the in-transit
+	warehouse, when its rejected material stays there."""
 	return frappe.db.get_value(
 		"Stock Ledger Entry",
 		{
@@ -992,7 +1046,7 @@ def get_stock_value_difference(voucher_no, voucher_detail_no, warehouse):
 			"warehouse": warehouse,
 			"is_cancelled": 0,
 		},
-		"stock_value_difference",
+		"sum(stock_value_difference)",
 	)
 
 
@@ -1078,6 +1132,8 @@ def get_purchase_receipts_against_po_details(po_details):
 		.on(purchase_receipt.name == purchase_receipt_item.parent)
 		.select(
 			purchase_receipt_item.name,
+			purchase_receipt_item.qty,
+			purchase_receipt_item.rejected_qty,
 			purchase_receipt_item.parent,
 			purchase_receipt_item.amount,
 			purchase_receipt_item.rate,
@@ -1091,23 +1147,30 @@ def get_purchase_receipts_against_po_details(po_details):
 		)
 		.orderby(CombineDatetime(purchase_receipt.posting_date, purchase_receipt.posting_time))
 		.orderby(purchase_receipt.name)
+		.orderby(purchase_receipt_item.idx)
 	)
 
 	return query.run(as_dict=True)
 
 
 def get_billed_amount_against_pr(pr_items):
-	# Get billed amount directly against Purchase Receipt
-
+	"""Billed amount directly against Purchase Receipt; debit notes that do not update the receipt are left out."""
 	if not pr_items:
 		return {}
 
+	purchase_invoice = frappe.qb.DocType("Purchase Invoice")
 	purchase_invoice_item = frappe.qb.DocType("Purchase Invoice Item")
 
 	query = (
 		frappe.qb.from_(purchase_invoice_item)
+		.inner_join(purchase_invoice)
+		.on(purchase_invoice_item.parent == purchase_invoice.name)
 		.select(fn.Sum(purchase_invoice_item.amount).as_("billed_amt"), purchase_invoice_item.pr_detail)
-		.where((purchase_invoice_item.pr_detail.isin(pr_items)) & (purchase_invoice_item.docstatus == 1))
+		.where(
+			(purchase_invoice_item.pr_detail.isin(pr_items))
+			& (purchase_invoice.docstatus == 1)
+			& updates_receipt_billing(purchase_invoice)
+		)
 		.groupby(purchase_invoice_item.pr_detail)
 	).run(as_dict=1)
 
@@ -1115,7 +1178,7 @@ def get_billed_amount_against_pr(pr_items):
 
 
 def get_billed_amount_against_po(po_items):
-	# Get billed amount directly against Purchase Order
+	"""Billed amount directly against Purchase Order; debit notes that do not update the receipt are left out."""
 	if not po_items:
 		return {}
 
@@ -1132,6 +1195,7 @@ def get_billed_amount_against_po(po_items):
 			& (purchase_invoice.docstatus == 1)
 			& (purchase_invoice_item.pr_detail.isnull())
 			& (purchase_invoice.update_stock == 0)
+			& updates_receipt_billing(purchase_invoice)
 		)
 		.groupby(purchase_invoice_item.po_detail)
 	).run(as_dict=1)
@@ -1139,28 +1203,49 @@ def get_billed_amount_against_po(po_items):
 	return {d.po_detail: flt(d.billed_amt) for d in query}
 
 
-def update_billing_percentage(pr_doc, update_modified=True, adjust_incoming_rate=False):
-	# Update Billing % based on pending accepted qty
+def update_billing_percentage(
+	pr_doc, update_modified=True, adjust_incoming_rate=False, validate_over_billing: bool = True
+):
+	"""Repair patches turn off `validate_over_billing`, so receipts billed over their allowance do not stop them."""
+	items = pr_doc.items
+	percent_billed = get_percent_billed(pr_doc, validate_over_billing)
+	pr_doc.db_set("per_billed", percent_billed)
+
+	if update_modified:
+		pr_doc.set_status(update=True)
+		pr_doc.notify_update()
+
+	if adjust_incoming_rate:
+		set_amount_difference_with_purchase_invoice(pr_doc, items)
+		adjust_incoming_rate_for_pr(pr_doc)
+
+
+def get_percent_billed(pr_doc, validate_over_billing: bool = True) -> float:
 	buying_settings = frappe.get_single("Buying Settings")
+	bill_for_rejected = buying_settings.bill_for_rejected_quantity_in_purchase_invoice
+	if buying_settings.set_landed_cost_based_on_purchase_invoice_rate:
+		return get_percent_billed_by_qty(pr_doc, pr_doc.items, bill_for_rejected)
+
+	return get_percent_billed_by_amount(pr_doc, pr_doc.items, bill_for_rejected, validate_over_billing)
+
+
+def get_percent_billed_by_amount(
+	pr_doc, items: list, bill_for_rejected: bool, validate_over_billing: bool
+) -> float:
 	over_billing_allowance = frappe.db.get_single_value("Accounts Settings", "over_billing_allowance")
 	role_allowed_to_over_bill = frappe.db.get_single_value("Accounts Settings", "role_allowed_to_over_bill")
 
-	total_amount, total_billed_amount, pi_landed_cost_amount = 0, 0, 0
+	total_amount, total_billed_amount = 0, 0
 	item_wise_returned_qty = get_item_wise_returned_qty(pr_doc)
-	billed_qty_amt = frappe._dict()
 
-	if adjust_incoming_rate:
-		billed_qty_amt = get_billed_qty_amount_against_purchase_receipt(pr_doc)
-		billed_qty_amt_based_on_po = get_billed_qty_amount_against_purchase_order(pr_doc)
-
-	for item in pr_doc.items:
+	for item in items:
 		returned_qty = flt(item_wise_returned_qty.get(item.name))
 		returned_amount = flt(returned_qty) * flt(item.rate)
 		pending_amount = flt(item.amount) - returned_amount
 
 		# When rejected qty is billable, its value is part of the billable base too
 		rejected_amount = 0.0
-		if buying_settings.bill_for_rejected_quantity_in_purchase_invoice:
+		if bill_for_rejected:
 			rejected_amount = flt(item.rejected_qty * item.rate, item.precision("amount"))
 			pending_amount = flt(item.amount) + rejected_amount
 
@@ -1176,54 +1261,7 @@ def update_billing_percentage(pr_doc, update_modified=True, adjust_incoming_rate
 
 		amount = flt(item.amount) + rejected_amount
 
-		if adjust_incoming_rate:
-			adjusted_amt = 0.0
-
-			if (
-				item.billed_amt is not None
-				and item.amount is not None
-				and (
-					billed_qty_amt.get(item.name) or billed_qty_amt_based_on_po.get(item.purchase_order_item)
-				)
-			):
-				qty = None
-				if billed_qty_amt.get(item.name):
-					qty = billed_qty_amt.get(item.name).get("qty")
-
-				if not qty and billed_qty_amt_based_on_po.get(item.purchase_order_item):
-					if item.qty < billed_qty_amt_based_on_po.get(item.purchase_order_item)["qty"]:
-						qty = item.qty
-					else:
-						qty = billed_qty_amt_based_on_po.get(item.purchase_order_item)["qty"]
-
-					billed_qty_amt_based_on_po[item.purchase_order_item]["qty"] -= qty
-
-				billed_amt = item.billed_amt
-				if billed_qty_amt.get(item.name):
-					billed_amt = flt(billed_qty_amt.get(item.name).get("amount"))
-				elif billed_qty_amt_based_on_po.get(item.purchase_order_item):
-					total_billed_qty = (
-						billed_qty_amt_based_on_po.get(item.purchase_order_item).get("qty") + qty
-					)
-
-					if total_billed_qty:
-						billed_amt = flt(
-							flt(billed_qty_amt_based_on_po.get(item.purchase_order_item).get("amount"))
-							* (qty / total_billed_qty)
-						)
-					else:
-						billed_amt = 0.0
-
-					# Reduce billed amount based on PO for next iterations
-					billed_qty_amt_based_on_po[item.purchase_order_item]["amount"] -= billed_amt
-
-				if qty:
-					adjusted_amt = flt(billed_amt / qty) * item.qty - flt(item.base_net_amount)
-
-			adjusted_amt = flt(adjusted_amt, item.precision("amount"))
-			pi_landed_cost_amount += adjusted_amt
-			item.db_set("amount_difference_with_purchase_invoice", adjusted_amt, update_modified=False)
-		elif amount and item.billed_amt > amount:
+		if validate_over_billing and amount and item.billed_amt > amount:
 			per_over_billed = flt(item.billed_amt / amount * 100 - 100, 2)
 			if (
 				per_over_billed > over_billing_allowance
@@ -1237,24 +1275,166 @@ def update_billing_percentage(pr_doc, update_modified=True, adjust_incoming_rate
 					)
 				)
 
-	if pi_landed_cost_amount < 0:
-		total_billed_amount += abs(pi_landed_cost_amount)
-
-	percent_billed = round(100 * (total_billed_amount / (total_amount or 1)), 6)
-	pr_doc.db_set("per_billed", percent_billed)
-
-	if update_modified:
-		pr_doc.set_status(update=True)
-		pr_doc.notify_update()
-
-	if adjust_incoming_rate:
-		adjust_incoming_rate_for_pr(pr_doc)
+	return round(100 * (total_billed_amount / (total_amount or 1)), 6)
 
 
-def get_billed_qty_amount_against_purchase_receipt(pr_doc):
-	pr_names = [d.name for d in pr_doc.items]
+def get_percent_billed_by_qty(pr_doc, items: list, bill_for_rejected: bool) -> float:
+	"""Share of each row's qty that is invoiced, weighted by the row's value, or by qty when no row has one."""
+	billable_qty = get_billable_qty_by_row(pr_doc, items, bill_for_rejected)
+	invoiced_qty = get_receipt_invoiced_qty(pr_doc, bill_for_rejected)
+	weigh_by_value = any(flt(item.rate) for item in items if billable_qty[item.name])
+
+	total_weight, billed_weight = 0.0, 0.0
+	for item in items:
+		qty = billable_qty[item.name]
+		if not qty:
+			continue
+
+		weight = abs(qty * flt(item.rate)) if weigh_by_value else abs(qty)
+		total_weight += weight
+		billed_weight += weight * min(flt(invoiced_qty.get(item.name)) / qty, 1)
+
+	return round(100 * (billed_weight / (total_weight or 1)), 6)
+
+
+def get_billable_qty_by_row(pr_doc, items: list, bill_for_rejected: bool) -> dict:
+	"""Qty left to bill per row; a receipt returned in full is measured against what it received."""
+	returned_qty = get_item_wise_returned_qty(pr_doc)
+	billable_qty = {
+		item.name: get_billable_qty(item, returned_qty.get(item.name), bill_for_rejected) for item in items
+	}
+	if any(qty > 0 for qty in billable_qty.values()):
+		return billable_qty
+
+	return {item.name: get_billable_qty(item, 0, bill_for_rejected) for item in items}
+
+
+def get_billable_qty(item, returned_qty: float | None, bill_for_rejected: bool) -> float:
+	if bill_for_rejected:
+		return flt(item.qty) + flt(item.rejected_qty)
+
+	return flt(item.qty) - flt(returned_qty)
+
+
+def get_receipt_invoiced_qty(pr_doc, bill_for_rejected: bool) -> dict:
+	"""Invoiced qty per Purchase Receipt Item, with Purchase Order invoices spread across receipts."""
+	billed = get_billed_qty_amount_against_purchase_receipt(
+		[item.name for item in pr_doc.items], billing_only=True
+	)
+	invoiced_qty = {pr_detail: row["qty"] for pr_detail, row in billed.items()}
+
+	po_details = [item.purchase_order_item for item in pr_doc.items if item.purchase_order_item]
+	if po_details:
+		invoiced_qty.update(get_invoiced_qty_based_on_po(po_details, bill_for_rejected))
+
+	for item in pr_doc.items:
+		if item.purchase_invoice_item:
+			invoiced_qty[item.name] = flt(item.qty)
+
+	return invoiced_qty
+
+
+def get_invoiced_qty_based_on_po(po_details: list, bill_for_rejected: bool) -> dict:
+	"""Fill receipts FIFO with the qty invoiced directly against the Purchase Order."""
+	pending_po_qty = get_qty_invoiced_against_po_for_receipts(po_details)
+
+	pr_items = get_purchase_receipts_against_po_details(po_details)
+	pr_item_names = [pr_item.name for pr_item in pr_items]
+	billed_against_pr = get_billed_qty_amount_against_purchase_receipt(pr_item_names, billing_only=True)
+	returned_qty = get_returned_qty_of_rows(pr_item_names)
+
+	invoiced_qty = {}
+	for pr_item in pr_items:
+		direct_qty = flt(billed_against_pr.get(pr_item.name, {}).get("qty"))
+		billable_qty = get_billable_qty(pr_item, returned_qty.get(pr_item.name), bill_for_rejected)
+		available_qty = flt(pending_po_qty.get(pr_item.purchase_order_item))
+		qty_from_po = max(min(billable_qty - direct_qty, available_qty), 0)
+
+		pending_po_qty[pr_item.purchase_order_item] = available_qty - qty_from_po
+		invoiced_qty[pr_item.name] = direct_qty + qty_from_po
+
+	return invoiced_qty
+
+
+def get_qty_invoiced_against_po_for_receipts(po_details: list) -> dict:
+	"""Qty invoiced against the Purchase Order itself, leaving out debit notes that do not touch receipts."""
+	purchase_invoice = frappe.qb.DocType("Purchase Invoice")
+	purchase_invoice_item = frappe.qb.DocType("Purchase Invoice Item")
+
+	query = (
+		frappe.qb.from_(purchase_invoice_item)
+		.inner_join(purchase_invoice)
+		.on(purchase_invoice_item.parent == purchase_invoice.name)
+		.select(purchase_invoice_item.po_detail, fn.Sum(purchase_invoice_item.qty))
+		.where(
+			(purchase_invoice_item.po_detail.isin(po_details))
+			& ((purchase_invoice_item.pr_detail.isnull()) | (purchase_invoice_item.pr_detail == ""))
+			& (purchase_invoice.docstatus == 1)
+			& (purchase_invoice.update_stock == 0)
+			& updates_receipt_billing(purchase_invoice)
+		)
+		.groupby(purchase_invoice_item.po_detail)
+	)
+
+	return frappe._dict(query.run())
+
+
+def set_amount_difference_with_purchase_invoice(pr_doc, items: list) -> None:
+	billed_qty_amt = get_billed_qty_amount_against_purchase_receipt([item.name for item in pr_doc.items])
+	billed_qty_amt_based_on_po = get_billed_qty_amount_against_purchase_order(pr_doc)
+
+	for item in items:
+		adjusted_amt = 0.0
+
+		if (
+			item.billed_amt is not None
+			and item.amount is not None
+			and (billed_qty_amt.get(item.name) or billed_qty_amt_based_on_po.get(item.purchase_order_item))
+		):
+			qty = None
+			if billed_qty_amt.get(item.name):
+				qty = billed_qty_amt.get(item.name).get("qty")
+
+			if not qty and billed_qty_amt_based_on_po.get(item.purchase_order_item):
+				if item.qty < billed_qty_amt_based_on_po.get(item.purchase_order_item)["qty"]:
+					qty = item.qty
+				else:
+					qty = billed_qty_amt_based_on_po.get(item.purchase_order_item)["qty"]
+
+				billed_qty_amt_based_on_po[item.purchase_order_item]["qty"] -= qty
+
+			billed_amt = item.billed_amt
+			if billed_qty_amt.get(item.name):
+				billed_amt = flt(billed_qty_amt.get(item.name).get("amount"))
+			elif billed_qty_amt_based_on_po.get(item.purchase_order_item):
+				total_billed_qty = billed_qty_amt_based_on_po.get(item.purchase_order_item).get("qty") + qty
+
+				if total_billed_qty:
+					billed_amt = flt(
+						flt(billed_qty_amt_based_on_po.get(item.purchase_order_item).get("amount"))
+						* (qty / total_billed_qty)
+					)
+				else:
+					billed_amt = 0.0
+
+				# Reduce billed amount based on PO for next iterations
+				billed_qty_amt_based_on_po[item.purchase_order_item]["amount"] -= billed_amt
+
+			if qty:
+				adjusted_amt = flt(billed_amt / qty) * item.qty - flt(item.base_net_amount)
+
+		adjusted_amt = flt(adjusted_amt, item.precision("amount"))
+		item.db_set("amount_difference_with_purchase_invoice", adjusted_amt, update_modified=False)
+
+
+def get_billed_qty_amount_against_purchase_receipt(pr_names: list, billing_only: bool = False) -> dict:
+	"""`billing_only` leaves out debit notes that do not update the receipt's billing."""
+	if not pr_names:
+		return frappe._dict()
+
 	parent_table = frappe.qb.DocType("Purchase Invoice")
 	table = frappe.qb.DocType("Purchase Invoice Item")
+	is_debit_note = is_invoice_debit_note(parent_table, table)
 	query = (
 		frappe.qb.from_(parent_table)
 		.inner_join(table)
@@ -1262,26 +1442,120 @@ def get_billed_qty_amount_against_purchase_receipt(pr_doc):
 		.select(
 			table.pr_detail,
 			fn.Sum(table.base_net_amount).as_("amount"),
-			fn.Sum(table.qty).as_("qty"),
+			fn.Sum(Case().when(is_debit_note, 0).else_(table.qty)).as_("qty"),
+			fn.Sum(Case().when(is_debit_note, -table.qty).else_(0)).as_("debit_note_qty"),
 		)
 		.where((table.pr_detail.isin(pr_names)) & (table.docstatus == 1))
 		.groupby(table.pr_detail)
 	)
+	if billing_only:
+		query = query.where(updates_receipt_billing(parent_table))
 	invoice_data = query.run(as_dict=1)
 
-	if not invoice_data:
-		return frappe._dict()
-
-	billed_qty_amt = frappe._dict()
-
-	for row in invoice_data:
-		if row.pr_detail not in billed_qty_amt:
-			billed_qty_amt[row.pr_detail] = {"amount": 0, "qty": 0}
-
-		billed_qty_amt[row.pr_detail]["amount"] += flt(row.amount)
-		billed_qty_amt[row.pr_detail]["qty"] += flt(row.qty)
+	billed_qty_amt = frappe._dict(
+		(row.pr_detail, {"amount": flt(row.amount), "qty": flt(row.qty)}) for row in invoice_data
+	)
+	debit_note_qty = {row.pr_detail: flt(row.debit_note_qty) for row in invoice_data if row.debit_note_qty}
+	if debit_note_qty:
+		returned_qty = get_returned_qty_left_for_invoice_debit_notes(list(debit_note_qty))
+		for pr_detail, qty in debit_note_qty.items():
+			billed = billed_qty_amt[pr_detail]
+			billed["qty"] -= min(qty, flt(returned_qty.get(pr_detail)))
+			# drop float residue, keep every other qty exact
+			if not flt(billed["qty"], 9):
+				billed["qty"] = 0
 
 	return billed_qty_amt
+
+
+def updates_receipt_billing(invoice):
+	"""Invoices that count as billing of a receipt: debit notes count only with Update Billed Amount in Purchase Receipt."""
+	return (invoice.is_return == 0) | (invoice.update_billed_amount_in_purchase_receipt == 1)
+
+
+def is_invoice_debit_note(invoice, invoice_item):
+	return (
+		(invoice.is_return == 1)
+		& (invoice.update_stock == 0)
+		& invoice_item.purchase_invoice_item.isnotnull()
+		& (invoice_item.purchase_invoice_item != "")
+	)
+
+
+def get_returned_qty_left_for_invoice_debit_notes(pr_names):
+	receipt = frappe.qb.DocType("Purchase Receipt")
+	return_item = frappe.qb.DocType("Purchase Receipt Item")
+	receipt_item = frappe.qb.DocType("Purchase Receipt Item").as_("receipt_item")
+	invoice_item = frappe.qb.DocType("Purchase Invoice Item")
+	billed_on_returns = frappe._dict(
+		frappe.qb.from_(invoice_item)
+		.inner_join(return_item)
+		.on(return_item.name == invoice_item.pr_detail)
+		.inner_join(receipt)
+		.on(receipt.name == return_item.parent)
+		.inner_join(receipt_item)
+		.on(receipt_item.name == return_item.purchase_receipt_item)
+		.select(
+			return_item.purchase_receipt_item,
+			fn.Sum(fn.Abs(invoice_item.qty) * invoice_item.conversion_factor)
+			/ receipt_item.conversion_factor,
+		)
+		.where(
+			(return_item.purchase_receipt_item.isin(pr_names))
+			& (receipt.is_return == 1)
+			& (receipt.docstatus == 1)
+			& (return_item.return_qty_from_rejected_warehouse == 0)
+			& (invoice_item.docstatus == 1)
+		)
+		.groupby(return_item.purchase_receipt_item, receipt_item.conversion_factor)
+		.run()
+	)
+
+	return {
+		pr_detail: max(flt(qty) - flt(billed_on_returns.get(pr_detail)), 0)
+		for pr_detail, qty in get_returned_qty_of_rows(pr_names).items()
+	}
+
+
+def update_landed_cost_of_returned_receipts(return_receipts, update_modified=True):
+	if not frappe.db.get_single_value("Buying Settings", "set_landed_cost_based_on_purchase_invoice_rate"):
+		return
+
+	for pr in get_returned_receipts_with_invoice_debit_notes(return_receipts):
+		update_billing_percentage(
+			frappe.get_doc("Purchase Receipt", pr),
+			update_modified=update_modified,
+			adjust_incoming_rate=True,
+		)
+
+
+def get_returned_receipts_with_invoice_debit_notes(return_receipts):
+	if not return_receipts:
+		return []
+
+	receipt = frappe.qb.DocType("Purchase Receipt")
+	return_item = frappe.qb.DocType("Purchase Receipt Item")
+	invoice = frappe.qb.DocType("Purchase Invoice")
+	invoice_item = frappe.qb.DocType("Purchase Invoice Item")
+	return (
+		frappe.qb.from_(receipt)
+		.inner_join(return_item)
+		.on(return_item.parent == receipt.name)
+		.inner_join(invoice_item)
+		.on(invoice_item.pr_detail == return_item.purchase_receipt_item)
+		.inner_join(invoice)
+		.on(invoice.name == invoice_item.parent)
+		.select(receipt.return_against)
+		.distinct()
+		.where(
+			(receipt.name.isin(list(return_receipts)))
+			& (receipt.is_return == 1)
+			& (return_item.purchase_receipt_item != "")
+			& (invoice_item.docstatus == 1)
+			& is_invoice_debit_note(invoice, invoice_item)
+		)
+		.run(pluck=True)
+	)
 
 
 def get_billed_qty_amount_against_purchase_order(pr_doc):
@@ -1344,25 +1618,32 @@ def get_item_wise_returned_qty(pr_doc):
 
 
 def get_returned_qty_of_rows(items):
+	"""Qty returned per Purchase Receipt Item, in the receipt row's UOM."""
 	if not items:
 		return frappe._dict()
 
+	receipt = frappe.qb.DocType("Purchase Receipt")
+	return_item = frappe.qb.DocType("Purchase Receipt Item")
+	receipt_item = frappe.qb.DocType("Purchase Receipt Item").as_("receipt_item")
+
 	return frappe._dict(
-		frappe.get_all(
-			"Purchase Receipt",
-			fields=[
-				"`tabPurchase Receipt Item`.purchase_receipt_item",
-				"sum(abs(`tabPurchase Receipt Item`.qty)) as qty",
-			],
-			filters=[
-				["Purchase Receipt", "docstatus", "=", 1],
-				["Purchase Receipt", "is_return", "=", 1],
-				["Purchase Receipt Item", "purchase_receipt_item", "in", items],
-				["Purchase Receipt Item", "return_qty_from_rejected_warehouse", "=", 0],
-			],
-			group_by="`tabPurchase Receipt Item`.purchase_receipt_item",
-			as_list=1,
+		frappe.qb.from_(return_item)
+		.inner_join(receipt)
+		.on(receipt.name == return_item.parent)
+		.inner_join(receipt_item)
+		.on(receipt_item.name == return_item.purchase_receipt_item)
+		.select(
+			return_item.purchase_receipt_item,
+			fn.Sum(fn.Abs(return_item.qty) * return_item.conversion_factor) / receipt_item.conversion_factor,
 		)
+		.where(
+			(receipt.docstatus == 1)
+			& (receipt.is_return == 1)
+			& (return_item.purchase_receipt_item.isin(items))
+			& (return_item.return_qty_from_rejected_warehouse == 0)
+		)
+		.groupby(return_item.purchase_receipt_item, receipt_item.conversion_factor)
+		.run()
 	)
 
 
@@ -1379,7 +1660,7 @@ def make_purchase_invoice(source_name, target_doc=None, args=None):
 	if doc.status == "Closed":
 		frappe.throw(_("Purchase Receipt {0} is closed and cannot be invoiced").format(frappe.bold(doc.name)))
 
-	returned_qty_map = get_returned_qty_map(source_name)
+	returned_qty_map = get_item_wise_returned_qty(doc)
 	invoiced_qty_map = get_invoiced_qty_map(source_name)
 	for ref, qty in get_qty_already_mapped(target_doc, "pr_detail").items():
 		invoiced_qty_map[ref] = invoiced_qty_map.get(ref, 0) + qty
@@ -1388,6 +1669,7 @@ def make_purchase_invoice(source_name, target_doc=None, args=None):
 		if len(target.get("items")) == 0:
 			frappe.throw(_("All items have already been Invoiced/Returned"))
 
+		set_internal_sales_invoice_references(source, target)
 		doc = frappe.get_doc(target)
 		doc.payment_terms_template = get_payment_terms_template(source.supplier, "Supplier", source.company)
 		doc.run_method("onload")
@@ -1480,13 +1762,63 @@ def make_purchase_invoice(source_name, target_doc=None, args=None):
 	return doclist
 
 
+def set_internal_sales_invoice_references(purchase_receipt, purchase_invoice):
+	"""Link an internal transfer's rows to the Sales Invoice rows that bill their Delivery Note rows."""
+	if purchase_receipt.is_return or not purchase_receipt.is_internal_transfer():
+		return
+
+	dn_detail_by_pr_detail = {row.name: row.delivery_note_item for row in purchase_receipt.items}
+	sales_invoice_items = get_sales_invoice_items(list(filter(None, dn_detail_by_pr_detail.values())))
+	sales_invoices = set()
+	for row in purchase_invoice.items:
+		if sales_invoice_item := sales_invoice_items.get(dn_detail_by_pr_detail.get(row.pr_detail)):
+			row.sales_invoice_item = sales_invoice_item.name
+			sales_invoices.add(sales_invoice_item.parent)
+
+	# with items from several receipts, all must belong to one Sales Invoice
+	if purchase_invoice.inter_company_invoice_reference:
+		sales_invoices.add(purchase_invoice.inter_company_invoice_reference)
+	purchase_invoice.inter_company_invoice_reference = (
+		sales_invoices.pop() if len(sales_invoices) == 1 else None
+	)
+
+
+def get_sales_invoice_items(delivery_note_items: list) -> dict:
+	"""Submitted Sales Invoice row of each Delivery Note row billed by exactly one."""
+	if not delivery_note_items:
+		return {}
+
+	dn_details_by_si_detail = defaultdict(list)
+	for si_detail, dn_detail in frappe.get_all(
+		"Delivery Note Item",
+		filters={"name": ["in", delivery_note_items], "si_detail": ["is", "set"]},
+		fields=["si_detail", "name"],
+		as_list=True,
+	):
+		dn_details_by_si_detail[si_detail].append(dn_detail)
+
+	items_by_dn_detail = defaultdict(list)
+	for item in frappe.get_all(
+		"Sales Invoice Item",
+		filters={"docstatus": 1, "qty": [">", 0]},
+		or_filters={"dn_detail": ["in", delivery_note_items], "name": ["in", list(dn_details_by_si_detail)]},
+		fields=["name", "parent", "dn_detail"],
+	):
+		for dn_detail in [item.dn_detail] if item.dn_detail else dn_details_by_si_detail[item.name]:
+			items_by_dn_detail[dn_detail].append(item)
+
+	return {dn_detail: items[0] for dn_detail, items in items_by_dn_detail.items() if len(items) == 1}
+
+
 def get_invoiced_qty_map(purchase_receipt):
-	"""returns a map: {pr_detail: invoiced_qty}"""
+	"""returns a map: {pr_detail: invoiced_qty}, leaving out returns that do not touch the receipt"""
 	invoiced_qty_map = {}
 
 	for pr_detail, qty in frappe.db.sql(
-		"""select pr_detail, qty from `tabPurchase Invoice Item`
-		where purchase_receipt=%s and docstatus=1""",
+		"""select pi_item.pr_detail, pi_item.qty from `tabPurchase Invoice Item` pi_item
+		inner join `tabPurchase Invoice` pi on pi.name = pi_item.parent
+		where pi_item.purchase_receipt=%s and pi_item.docstatus=1
+		and (pi.is_return = 0 or pi.update_billed_amount_in_purchase_receipt = 1)""",
 		purchase_receipt,
 	):
 		if not invoiced_qty_map.get(pr_detail):
@@ -1494,30 +1826,6 @@ def get_invoiced_qty_map(purchase_receipt):
 		invoiced_qty_map[pr_detail] += qty
 
 	return invoiced_qty_map
-
-
-def get_returned_qty_map(purchase_receipt):
-	"""returns a map: {pr_detail: returned_qty}"""
-
-	pr = frappe.qb.DocType("Purchase Receipt")
-	pr_item = frappe.qb.DocType("Purchase Receipt Item")
-
-	query = (
-		frappe.qb.from_(pr)
-		.inner_join(pr_item)
-		.on(pr.name == pr_item.parent)
-		.select(pr_item.purchase_receipt_item, Sum(Abs(pr_item.qty)).as_("qty"))
-		.where(
-			(pr.docstatus == 1)
-			& (pr.is_return == 1)
-			& (pr.return_against == purchase_receipt)
-			& (pr_item.purchase_receipt_item.isnotnull())
-			& (pr_item.return_qty_from_rejected_warehouse == 0)
-		)
-		.groupby(pr_item.purchase_receipt_item)
-	).run(as_list=1)
-
-	return frappe._dict(query) if query else frappe._dict()
 
 
 @frappe.whitelist()

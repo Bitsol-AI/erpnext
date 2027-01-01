@@ -210,7 +210,7 @@ frappe.ui.form.on("Dunning", {
 		}
 	},
 	posting_date: function (frm) {
-		frm.trigger("calculate_overdue_days");
+		return frm.trigger("calculate_overdue_days");
 	},
 	rate_of_interest: function (frm) {
 		frm.trigger("calculate_interest");
@@ -231,12 +231,16 @@ frappe.ui.form.on("Dunning", {
 				frappe.model.set_value(row.doctype, row.name, "overdue_days", overdue_days);
 			}
 		});
+		return frm.trigger("calculate_interest");
 	},
 	calculate_interest: function (frm) {
 		frm.doc.overdue_payments.forEach((row) => {
 			const interest_per_day = frm.doc.rate_of_interest / 100 / 365;
+			const interest_days = row.interest_from
+				? Math.max(moment(frm.doc.posting_date).diff(row.interest_from, "days"), 0)
+				: row.overdue_days;
 			const interest = flt(
-				interest_per_day * row.overdue_days * row.outstanding,
+				interest_per_day * interest_days * row.outstanding,
 				precision("interest", row)
 			);
 			frappe.model.set_value(row.doctype, row.name, "interest", interest);
