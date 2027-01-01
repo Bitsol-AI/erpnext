@@ -68,6 +68,8 @@ class TestOrder(FrappeTestCase):
 					)
 
 	def test_pay_button_is_hidden_for_purchase_documents(self):
+		# the template also loads the jinja methods of the other installed apps
+		installed_apps = [*frappe.get_installed_apps(), "payments"]
 		purchase_order = create_purchase_order(qty=1, rate=100)
 		purchase_invoice = make_purchase_invoice(purchase_order.name)
 		purchase_invoice.insert()
@@ -78,7 +80,7 @@ class TestOrder(FrappeTestCase):
 			with (
 				self.subTest(doctype=doc.doctype),
 				as_user(user),
-				patch.object(frappe, "get_installed_apps", return_value=["frappe", "erpnext", "payments"]),
+				patch.object(frappe, "get_installed_apps", return_value=installed_apps),
 				patch.dict(frappe.form_dict, {"doctype": doc.doctype, "name": doc.name}),
 			):
 				self.assertTrue(frappe.has_permission("Payment Request", "create"))
