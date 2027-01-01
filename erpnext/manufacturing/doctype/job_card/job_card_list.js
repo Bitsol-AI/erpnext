@@ -7,11 +7,12 @@ frappe.listview_settings["Job Card"] = {
 			Completed: "green",
 			Cancelled: "red",
 			"Material Transferred": "blue",
+			"Partially Transferred": "yellow",
 			Open: "red",
 		};
 		const status = doc.status || "Open";
 		const color = status_colors[status] || "blue";
 
-		return [__(status), color, `status,=,${status}`];
+		return [__(status, null, "Job Card"), color, `status,=,${status}`];
 	},
 };

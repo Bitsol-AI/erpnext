@@ -3,16 +3,19 @@
 
 
 import unittest
+from unittest.mock import patch
 
 import frappe
 from frappe.tests.utils import FrappeTestCase, change_settings
+from frappe.utils import add_days, today
 
+from erpnext.accounts.doctype.pricing_rule.pricing_rule import remove_pricing_rule_for_item
 from erpnext.accounts.doctype.purchase_invoice.test_purchase_invoice import make_purchase_invoice
 from erpnext.accounts.doctype.sales_invoice.test_sales_invoice import create_sales_invoice
 from erpnext.controllers.sales_and_purchase_return import make_return_doc
 from erpnext.selling.doctype.sales_order.test_sales_order import make_sales_order
 from erpnext.stock.doctype.item.test_item import make_item
-from erpnext.stock.get_item_details import get_item_details
+from erpnext.stock.get_item_details import apply_price_list, get_item_details
 
 
 class TestPricingRule(FrappeTestCase):
@@ -47,10 +50,10 @@ class TestPricingRule(FrappeTestCase):
 				"item_code": "_Test Item",
 				"company": "_Test Company",
 				"price_list": "_Test Price List",
-				"currency": "_Test Currency",
+				"currency": "INR",
 				"doctype": "Sales Order",
 				"conversion_rate": 1,
-				"price_list_currency": "_Test Currency",
+				"price_list_currency": "INR",
 				"plc_conversion_rate": 1,
 				"order_type": "Sales",
 				"customer": "_Test Customer",
@@ -143,10 +146,10 @@ class TestPricingRule(FrappeTestCase):
 				"item_code": "_Test FG Item 2",
 				"company": "_Test Company",
 				"price_list": "_Test Price List",
-				"currency": "_Test Currency",
+				"currency": "INR",
 				"doctype": "Sales Order",
 				"conversion_rate": 1,
-				"price_list_currency": "_Test Currency",
+				"price_list_currency": "INR",
 				"plc_conversion_rate": 1,
 				"order_type": "Sales",
 				"customer": "_Test Customer",
@@ -191,10 +194,10 @@ class TestPricingRule(FrappeTestCase):
 				"item_group": "Products",
 				"company": "_Test Company",
 				"price_list": "_Test Price List",
-				"currency": "_Test Currency",
+				"currency": "INR",
 				"doctype": "Sales Order",
 				"conversion_rate": 1,
-				"price_list_currency": "_Test Currency",
+				"price_list_currency": "INR",
 				"plc_conversion_rate": 1,
 				"order_type": "Sales",
 				"customer": "_Test Customer",
@@ -231,10 +234,10 @@ class TestPricingRule(FrappeTestCase):
 				"item_code": "_Test Item",
 				"company": "_Test Company",
 				"price_list": "_Test Price List",
-				"currency": "_Test Currency",
+				"currency": "INR",
 				"doctype": "Sales Order",
 				"conversion_rate": 1,
-				"price_list_currency": "_Test Currency",
+				"price_list_currency": "INR",
 				"plc_conversion_rate": 1,
 				"order_type": "Sales",
 				"customer": "_Test Customer",
@@ -298,10 +301,10 @@ class TestPricingRule(FrappeTestCase):
 				"item_code": "Test Variant PRT",
 				"company": "_Test Company",
 				"price_list": "_Test Price List",
-				"currency": "_Test Currency",
+				"currency": "INR",
 				"doctype": "Sales Order",
 				"conversion_rate": 1,
-				"price_list_currency": "_Test Currency",
+				"price_list_currency": "INR",
 				"plc_conversion_rate": 1,
 				"order_type": "Sales",
 				"customer": "_Test Customer",
@@ -335,6 +338,31 @@ class TestPricingRule(FrappeTestCase):
 
 		details = get_item_details(args)
 		self.assertEqual(details.get("discount_percentage"), 17.5)
+
+	def test_pricing_rule_with_template_and_its_variant(self):
+		if not frappe.db.exists("Item", "Test Variant PRT"):
+			variant = frappe.new_doc("Item")
+			variant.item_code = "Test Variant PRT"
+			variant.item_name = "Test Variant PRT"
+			variant.item_group = "_Test Item Group"
+			variant.is_stock_item = 1
+			variant.variant_of = "_Test Variant Item"
+			variant.stock_uom = "_Test UOM"
+			variant.append("attributes", {"attribute": "Test Size", "attribute_value": "Medium"})
+			variant.insert()
+
+		rule = frappe.new_doc("Pricing Rule")
+		rule.title = "_Test Pricing Rule Template Variant"
+		rule.apply_on = "Item Code"
+		rule.currency = "USD"
+		rule.selling = 1
+		rule.rate_or_discount = "Discount Percentage"
+		rule.discount_percentage = 10
+		rule.company = "_Test Company"
+		rule.append("items", {"item_code": "_Test Variant Item"})
+		rule.append("items", {"item_code": "Test Variant PRT"})
+
+		self.assertRaises(frappe.ValidationError, rule.insert)
 
 	def test_pricing_rule_for_stock_qty(self):
 		test_record = {
@@ -378,6 +406,57 @@ class TestPricingRule(FrappeTestCase):
 		self.assertEqual(so.items[0].discount_percentage, 0)
 		self.assertEqual(so.items[0].rate, 100)
 
+	def test_pricing_rule_min_qty_with_conversion_factor_float_precision(self):
+		item = make_box_item_with_pricing_rule(min_qty=57)
+
+		details = get_box_item_details(item.name)
+
+		self.assertEqual(details.discount_percentage, 10)
+		self.assertEqual(details.stock_qty, 57)
+
+	def test_pricing_rule_min_amount_with_conversion_factor_float_precision(self):
+		# 0.57 Box at 10000 is 5699.999999999999
+		item = make_box_item_with_pricing_rule(min_amt=5700)
+
+		details = get_box_item_details(item.name)
+
+		self.assertEqual(details.discount_percentage, 10)
+
+	def test_pricing_rule_max_qty_in_rule_uom_with_conversion_factor_float_precision(self):
+		item = make_box_item_with_pricing_rule(uom="Box", min_qty=0.5, max_qty=0.57)
+
+		details = get_box_item_details(item.name)
+
+		self.assertEqual(details.discount_percentage, 10)
+
+	def test_price_list_applies_min_qty_pricing_rule_with_conversion_factor_float_precision(self):
+		item = make_box_item_with_pricing_rule(min_qty=57)
+
+		result = apply_price_list(
+			frappe._dict(
+				company="_Test Company",
+				price_list="_Test Price List",
+				currency="INR",
+				doctype="Sales Order",
+				conversion_rate=1,
+				price_list_currency="INR",
+				plc_conversion_rate=1,
+				customer="_Test Customer",
+				transaction_date=today(),
+				items=[
+					frappe._dict(
+						doctype="Sales Order Item",
+						item_code=item.name,
+						uom="Box",
+						conversion_factor=100,
+						qty=0.57,
+					)
+				],
+			)
+		)
+
+		self.assertEqual(result["children"][0].discount_percentage, 10)
+
 	def test_pricing_rule_with_margin_and_discount(self):
 		frappe.delete_doc_if_exists("Pricing Rule", "_Test Pricing Rule")
 		make_pricing_rule(
@@ -415,6 +494,82 @@ class TestPricingRule(FrappeTestCase):
 		self.assertEqual(item.discount_amount, 110)
 		self.assertEqual(item.rate, 990)
 
+	def test_validate_applied_rule_only_checks_the_row(self):
+		frappe.delete_doc_if_exists("Pricing Rule", "_Test Pricing Rule")
+		pricing_rule = make_pricing_rule(
+			selling=1, margin_type="Percentage", margin_rate_or_amount=10, discount_percentage=5
+		)
+		pricing_rule.validate_applied_rule = 1
+		pricing_rule.save()
+
+		# the rule would price the row at 1,045, so a lower typed rate still gives it
+		si = make_invoice_with_rate(1000)
+		self.assertEqual(si.items[0].rate, 1000)
+		self.assertFalse(si.items[0].margin_rate_or_amount)
+		self.assertFalse(has_unapplied_rule_warning())
+
+		si = make_invoice_with_rate(1100)
+		self.assertTrue(has_unapplied_rule_warning())
+		# fetching the rules again, as the form does on a qty change, keeps the typed margin
+		self.assertNotIn("margin_type", get_pricing_details_for_row(si, si.items[0]))
+
+		pricing_rule.update(
+			{"rate_or_discount": "Rate", "rate": 700, "discount_percentage": 0, "margin_type": None}
+		)
+		pricing_rule.save()
+		make_invoice_with_rate(1000)
+		self.assertTrue(has_unapplied_rule_warning())
+
+		make_invoice_with_rate(600)
+		self.assertFalse(has_unapplied_rule_warning())
+
+	def test_validate_applied_rate_rule_in_rule_uom(self):
+		frappe.delete_doc_if_exists("Pricing Rule", "_Test Pricing Rule")
+		item = make_item(
+			"_Test Validate Rule Box Item",
+			{"item_group": "_Test Item Group", "uoms": [{"uom": "Box", "conversion_factor": 10}]},
+		)
+		# the rule rate is per Box, so it is not multiplied by the conversion factor
+		pricing_rule = frappe.new_doc("Pricing Rule")
+		pricing_rule.update(
+			{
+				"title": "_Test Pricing Rule",
+				"company": "_Test Company",
+				"apply_on": "Item Group",
+				"selling": 1,
+				"currency": "INR",
+				"rate_or_discount": "Rate",
+				"rate": 700,
+				"validate_applied_rule": 1,
+			}
+		)
+		pricing_rule.append("item_groups", {"item_group": "_Test Item Group", "uom": "Box"})
+		pricing_rule.insert()
+
+		make_invoice_with_rate(800, item_code=item.name, uom="Box", conversion_factor=10)
+		self.assertTrue(has_unapplied_rule_warning())
+
+		make_invoice_with_rate(700, item_code=item.name, uom="Box", conversion_factor=10)
+		self.assertFalse(has_unapplied_rule_warning())
+
+	def test_typed_rate_stays_when_no_pricing_rule_is_applied(self):
+		# A coupon based rule without its coupon is considered but not applied: the row holds "[]".
+		frappe.delete_doc_if_exists("Pricing Rule", "_Test Pricing Rule")
+		pricing_rule = make_pricing_rule(selling=1, discount_percentage=10)
+		pricing_rule.db_set("coupon_code_based", 1)
+
+		si = create_sales_invoice(do_not_save=True)
+		si.items[0].price_list_rate = 100
+		si.items[0].rate = 120
+		si.payment_schedule = []
+		si.insert(ignore_permissions=True)
+		self.assertEqual(si.items[0].rate, 120)
+
+		si.save()
+		si.submit()
+		self.assertEqual(si.items[0].rate, 120)
+		self.assertEqual(si.items[0].margin_rate_or_amount, 20)
+
 	def test_pricing_rule_for_product_discount_on_same_item(self):
 		frappe.delete_doc_if_exists("Pricing Rule", "_Test Pricing Rule")
 		test_record = {
@@ -445,6 +600,12 @@ class TestPricingRule(FrappeTestCase):
 		so.load_from_db()
 		self.assertEqual(so.items[1].is_free_item, 1)
 		self.assertEqual(so.items[1].item_code, "_Test Item")
+
+		# The form drops the free row that a rule reset names.
+		details = remove_pricing_rule_for_item(
+			so.items[0].pricing_rules, frappe._dict(), item_code="_Test Item"
+		)
+		self.assertEqual(details.remove_free_item, "_Test Item")
 
 	def test_pricing_rule_for_product_discount_on_different_item(self):
 		frappe.delete_doc_if_exists("Pricing Rule", "_Test Pricing Rule")
@@ -559,10 +720,10 @@ class TestPricingRule(FrappeTestCase):
 				"item_code": "_Test Item",
 				"company": "_Test Company",
 				"price_list": "_Test Price List",
-				"currency": "_Test Currency",
+				"currency": "INR",
 				"doctype": "Sales Invoice",
 				"conversion_rate": 1,
-				"price_list_currency": "_Test Currency",
+				"price_list_currency": "INR",
 				"plc_conversion_rate": 1,
 				"order_type": "Sales",
 				"customer": "_Test Customer",
@@ -573,6 +734,85 @@ class TestPricingRule(FrappeTestCase):
 		details = get_item_details(args)
 
 		self.assertTrue(details)
+
+	def test_condition_filters_item_rule_before_group_rule_selection(self):
+		group = frappe.get_doc(doctype="Item Group", item_group_name="_Test Conditional Pricing Group")
+		group.insert()
+		item = make_item("_Test Conditional Pricing Item", {"item_group": group.name, "is_stock_item": 0})
+		group_rule = frappe.get_doc(
+			{
+				"doctype": "Pricing Rule",
+				"title": "_Test Conditional Group Rule",
+				"company": "_Test Company",
+				"selling": 1,
+				"apply_on": "Item Group",
+				"item_groups": [{"item_group": group.name}],
+				"currency": "INR",
+				"price_or_product_discount": "Price",
+				"rate_or_discount": "Discount Percentage",
+				"discount_percentage": 10,
+				"apply_multiple_pricing_rules": 1,
+				"has_priority": 1,
+				"priority": 3,
+			}
+		).insert()
+		item_rule = frappe.get_doc(
+			{
+				"doctype": "Pricing Rule",
+				"title": "_Test Conditional Item Rule",
+				"company": "_Test Company",
+				"selling": 1,
+				"apply_on": "Item Code",
+				"items": [{"item_code": item.name}],
+				"currency": "INR",
+				"price_or_product_discount": "Price",
+				"rate_or_discount": "Discount Percentage",
+				"discount_percentage": 2,
+				"condition": "customer == '_Test Customer 1'",
+			}
+		).insert()
+
+		order = make_sales_order(
+			item_code=item.name, customer="_Test Customer", price_list_rate=100, do_not_submit=True
+		)
+		self.assertEqual(order.items[0].rate, 90)
+		self.assertEqual(frappe.parse_json(order.items[0].pricing_rules), [group_rule.name])
+		order.items[0].qty = 2
+		order.save()
+		self.assertEqual(order.items[0].rate, 90)
+		self.assertEqual(frappe.parse_json(order.items[0].pricing_rules), [group_rule.name])
+
+		order = make_sales_order(
+			item_code=item.name, customer="_Test Customer 1", price_list_rate=100, do_not_submit=True
+		)
+		self.assertEqual(order.items[0].rate, 98)
+		self.assertEqual(frappe.parse_json(order.items[0].pricing_rules), [item_rule.name])
+
+		item_rule.coupon_code_based = 1
+		item_rule.save()
+		coupon = frappe.get_doc(
+			{
+				"doctype": "Coupon Code",
+				"coupon_name": "_Test Conditional Coupon",
+				"coupon_code": "CONDITIONALPRICING",
+				"pricing_rule": item_rule.name,
+				"valid_from": "2014-01-01",
+				"maximum_use": 10,
+			}
+		).insert()
+		for customer, selected_coupon, expected_rule, expected_rate in (
+			("_Test Customer", coupon.name, group_rule.name, 90),
+			("_Test Customer 1", coupon.name, item_rule.name, 98),
+			("_Test Customer 1", None, group_rule.name, 90),
+		):
+			with self.subTest(customer=customer, coupon=selected_coupon):
+				order = make_sales_order(
+					item_code=item.name, customer=customer, price_list_rate=100, do_not_save=True
+				)
+				order.coupon_code = selected_coupon
+				order.insert()
+				self.assertEqual(order.items[0].rate, expected_rate)
+				self.assertEqual(frappe.parse_json(order.items[0].pricing_rules), [expected_rule])
 
 	def test_pricing_rule_for_condition(self):
 		frappe.delete_doc_if_exists("Pricing Rule", "_Test Pricing Rule")
@@ -933,6 +1173,82 @@ class TestPricingRule(FrappeTestCase):
 		item.delete()
 		group.delete()
 
+	def test_parent_item_group_uom_rate_rule_on_submit(self):
+		parent_group = frappe.get_doc(
+			doctype="Item Group", item_group_name="_Test Pricing Rule Parent Group UOM", is_group=1
+		).insert()
+		frappe.get_doc(
+			doctype="Item Group",
+			item_group_name="_Test Pricing Rule Child Group UOM",
+			parent_item_group=parent_group.name,
+		).insert()
+		make_item(
+			"Item with Parent Group UOM Rule",
+			{
+				"item_group": "_Test Pricing Rule Child Group UOM",
+				"stock_uom": "Nos",
+				"uoms": [dict(uom="Box", conversion_factor=10)],
+			},
+		)
+		frappe.get_doc(
+			{
+				"doctype": "Pricing Rule",
+				"title": "_Test Parent Item Group UOM Rule",
+				"apply_on": "Item Group",
+				"item_groups": [{"item_group": parent_group.name, "uom": "Box"}],
+				"selling": 1,
+				"currency": "INR",
+				"rate_or_discount": "Rate",
+				"rate": 101,
+				"company": "_Test Company",
+			}
+		).insert()
+
+		si = create_sales_invoice(
+			item_code="Item with Parent Group UOM Rule", uom="Box", conversion_factor=10, do_not_submit=True
+		)
+		self.assertEqual(si.items[0].rate, 101)
+
+		si.submit()
+		si.reload()
+		self.assertEqual(si.items[0].price_list_rate, 101)
+		self.assertEqual(si.items[0].rate, 101)
+
+	def test_uom_rate_rule_rows_keep_their_own_uom_on_submit(self):
+		for item_code in ("Item with Box UOM Rule Row", "Item with Blank UOM Rule Row"):
+			make_item(item_code, {"stock_uom": "Nos", "uoms": [dict(uom="Box", conversion_factor=10)]})
+
+		frappe.get_doc(
+			{
+				"doctype": "Pricing Rule",
+				"title": "_Test Box and Blank UOM Rule",
+				"apply_on": "Item Code",
+				"items": [
+					{"item_code": "Item with Box UOM Rule Row", "uom": "Box"},
+					{"item_code": "Item with Blank UOM Rule Row"},
+				],
+				"selling": 1,
+				"currency": "INR",
+				"rate_or_discount": "Rate",
+				"rate": 101,
+				"company": "_Test Company",
+			}
+		).insert()
+
+		si = create_sales_invoice(
+			item_code="Item with Box UOM Rule Row", uom="Box", conversion_factor=10, do_not_save=True
+		)
+		si.append(
+			"items",
+			{**si.items[0].as_dict(no_default_fields=True), "item_code": "Item with Blank UOM Rule Row"},
+		)
+		si.insert()
+		si.submit()
+		si.reload()
+
+		self.assertEqual(si.items[0].rate, 101)
+		self.assertEqual(si.items[1].rate, 1010)
+
 	def test_pricing_rule_for_different_currency(self):
 		make_item("Test Sanitizer Item")
 
@@ -975,7 +1291,7 @@ class TestPricingRule(FrappeTestCase):
 				"currency": "USD",
 				"doctype": "Sales Invoice",
 				"conversion_rate": 1,
-				"price_list_currency": "_Test Currency",
+				"price_list_currency": "INR",
 				"plc_conversion_rate": 1,
 				"order_type": "Sales",
 				"customer": "_Test Customer",
@@ -995,7 +1311,7 @@ class TestPricingRule(FrappeTestCase):
 				"currency": "INR",
 				"doctype": "Sales Invoice",
 				"conversion_rate": 1,
-				"price_list_currency": "_Test Currency",
+				"price_list_currency": "INR",
 				"plc_conversion_rate": 1,
 				"order_type": "Sales",
 				"customer": "_Test Customer",
@@ -1053,6 +1369,208 @@ class TestPricingRule(FrappeTestCase):
 
 		for doc in [si, si1]:
 			doc.delete()
+
+	def test_transaction_discount_removed_when_pricing_rule_is_not_applicable(self):
+		frappe.delete_doc_if_exists("Pricing Rule", "_Test Pricing Rule")
+		pricing_rule = make_pricing_rule(
+			selling=1,
+			apply_on="Transaction",
+			price_or_product_discount="Price",
+			discount_percentage=4,
+		)
+
+		si = create_sales_invoice(qty=5, rate=100, do_not_submit=True)
+		self.assertEqual(si.additional_discount_percentage, 4)
+		self.assertEqual(si.discount_amount, 20)
+
+		pricing_rule.valid_from = add_days(si.posting_date, -10)
+		pricing_rule.valid_upto = add_days(si.posting_date, -1)
+		pricing_rule.save()
+
+		si.reload()
+		si.items[0].qty = 6
+		frappe.clear_messages()
+		si.save()
+		self.assertEqual(si.additional_discount_percentage, 0)
+		self.assertEqual(si.discount_amount, 0)
+		self.assertEqual(si.grand_total, 600)
+		self.assertEqual(sum(d.payment_amount for d in si.payment_schedule), si.grand_total)
+		self.assertTrue(any(d.get("title") == "Discount Removed" for d in frappe.get_message_log()))
+
+		# discount entered by the user after the rule is no longer applicable is retained
+		si.additional_discount_percentage = 2
+		si.save()
+		si.items[0].qty = 5
+		si.save()
+		self.assertEqual(si.additional_discount_percentage, 2)
+		self.assertEqual(si.discount_amount, 10)
+
+		si.delete()
+
+	def test_payment_schedule_updated_on_transaction_discount_removal(self):
+		frappe.delete_doc_if_exists("Pricing Rule", "_Test Pricing Rule")
+		pricing_rule = make_pricing_rule(
+			selling=1,
+			apply_on="Transaction",
+			price_or_product_discount="Price",
+			discount_percentage=4,
+		)
+
+		si = create_sales_invoice(qty=5, rate=100, do_not_save=True)
+		si.payment_terms_template = "_Test Payment Term Template"
+		si.insert()
+		self.assertEqual(si.grand_total, 480)
+		self.assertEqual([d.payment_amount for d in si.payment_schedule], [240, 240])
+
+		pricing_rule.valid_from = add_days(si.posting_date, -10)
+		pricing_rule.valid_upto = add_days(si.posting_date, -1)
+		pricing_rule.save()
+
+		si.reload()
+		si.submit()
+		self.assertEqual(si.discount_amount, 0)
+		self.assertEqual(si.grand_total, 500)
+		self.assertEqual([d.payment_amount for d in si.payment_schedule], [250, 250])
+
+		payment_schedule = frappe.get_all(
+			"Payment Schedule", filters={"parent": si.name}, pluck="payment_amount", order_by="idx"
+		)
+		self.assertEqual(payment_schedule, [250, 250])
+
+	def test_manual_transaction_discount_retained_with_expired_pricing_rule(self):
+		frappe.delete_doc_if_exists("Pricing Rule", "_Test Pricing Rule")
+		pricing_rule = make_pricing_rule(
+			selling=1,
+			apply_on="Transaction",
+			price_or_product_discount="Price",
+			discount_percentage=4,
+		)
+		pricing_rule.valid_from = add_days(today(), -10)
+		pricing_rule.valid_upto = add_days(today(), -1)
+		pricing_rule.save()
+
+		# manual discount matching the expired rule is not removed
+		si = create_sales_invoice(qty=5, rate=100, do_not_submit=True)
+		si.additional_discount_percentage = 4
+		si.save()
+		si.reload()
+		si.items[0].qty = 6
+		si.save()
+		self.assertEqual(si.additional_discount_percentage, 4)
+		self.assertEqual(si.grand_total, 576)
+
+		si.submit()
+		self.assertEqual(si.additional_discount_percentage, 4)
+
+	def test_coupon_transaction_discount_without_tracking(self):
+		frappe.delete_doc_if_exists("Pricing Rule", "_Test Pricing Rule")
+		pricing_rule = make_pricing_rule(
+			selling=1,
+			apply_on="Transaction",
+			price_or_product_discount="Price",
+			discount_percentage=50,
+		)
+		pricing_rule.coupon_code_based = 1
+		pricing_rule.apply_discount_on = "Grand Total"
+		pricing_rule.save()
+		coupon = frappe.get_doc(
+			{
+				"doctype": "Coupon Code",
+				"coupon_name": "_Test Legacy Transaction Coupon",
+				"coupon_code": "LEGACYTRANSACTION",
+				"pricing_rule": pricing_rule.name,
+			}
+		).insert()
+
+		for discount_percentage, discount_amount in [(50, 0), (0, 100)]:
+			pricing_rule.rate_or_discount = (
+				"Discount Percentage" if discount_percentage else "Discount Amount"
+			)
+			pricing_rule.discount_percentage = discount_percentage
+			pricing_rule.discount_amount = discount_amount
+			pricing_rule.save()
+
+			# An unused coupon must not change a manual discount or its basis.
+			doc = create_sales_invoice(qty=3, rate=1000, do_not_save=True)
+			doc.apply_discount_on = "Net Total"
+			doc.additional_discount_percentage = 20
+			doc.insert()
+			doc.reload()
+			self.assertEqual(doc.additional_discount_percentage, 20)
+			self.assertEqual(doc.discount_amount, 600)
+			self.assertEqual(doc.apply_discount_on, "Net Total")
+
+			for manual_discount in [None, 200]:
+				with self.subTest(discount_percentage=discount_percentage, manual_discount=manual_discount):
+					doc = make_sales_order(qty=3, rate=1000, do_not_save=True)
+					doc.coupon_code = coupon.name
+					# Reproduce orders saved before transaction rules were tracked.
+					with patch("erpnext.accounts.doctype.pricing_rule.utils.set_transaction_pricing_rules"):
+						doc.insert()
+					doc.reload()
+					self.assertFalse(doc.pricing_rules)
+					self.assertEqual(doc.discount_amount, 1500 if discount_percentage else 100)
+
+					doc.coupon_code = None
+					if manual_discount is not None:
+						doc.additional_discount_percentage = 0
+						doc.discount_amount = manual_discount
+					doc.save()
+					doc.reload()
+					self.assertEqual(doc.additional_discount_percentage, 0)
+					self.assertEqual(doc.discount_amount, manual_discount or 0)
+					self.assertEqual(doc.grand_total, 3000 - (manual_discount or 0))
+					self.assertEqual(sum(d.payment_amount for d in doc.payment_schedule), doc.grand_total)
+
+		# Selecting an inapplicable coupon does not make a manual discount belong to that rule.
+		for apply_on in ["Transaction", "Item Code"]:
+			pricing_rule.apply_on = apply_on
+			pricing_rule.min_qty = 10 if apply_on == "Transaction" else 0
+			if apply_on == "Item Code":
+				pricing_rule.append("items", {"item_code": "_Test Item 2"})
+			pricing_rule.save()
+			doc = make_sales_order(qty=3, rate=1000, do_not_save=True)
+			doc.coupon_code = coupon.name
+			doc.apply_discount_on = "Grand Total"
+			doc.discount_amount = 100
+			doc.insert()
+			doc.reload()
+			doc.coupon_code = None
+			doc.save()
+			doc.reload()
+			self.assertEqual(doc.discount_amount, 100)
+			self.assertEqual(doc.grand_total, 2900)
+
+	def test_transaction_discount_replaced_by_another_pricing_rule(self):
+		frappe.delete_doc_if_exists("Pricing Rule", "_Test Pricing Rule")
+		pricing_rule = make_pricing_rule(
+			selling=1,
+			apply_on="Transaction",
+			price_or_product_discount="Price",
+			discount_percentage=4,
+		)
+
+		si = create_sales_invoice(qty=5, rate=100, do_not_submit=True)
+		self.assertEqual(si.additional_discount_percentage, 4)
+
+		pricing_rule.valid_from = add_days(si.posting_date, -10)
+		pricing_rule.valid_upto = add_days(si.posting_date, -1)
+		pricing_rule.save()
+
+		make_pricing_rule(
+			title="_Test Pricing Rule Discount Amount",
+			selling=1,
+			apply_on="Transaction",
+			price_or_product_discount="Price",
+			rate_or_discount="Discount Amount",
+			discount_amount=30,
+		)
+
+		si.reload()
+		si.save()
+		self.assertEqual(si.additional_discount_percentage, 0)
+		self.assertEqual(si.discount_amount, 30)
+		self.assertEqual(si.grand_total, 470)
 
 	def test_remove_pricing_rule(self):
 		item = make_item("Water Flask")
@@ -1520,8 +2038,168 @@ class TestPricingRule(FrappeTestCase):
 		debit_note.delete()
 		pi.cancel()
 
+	@change_settings("Stock Settings", {"auto_insert_price_list_rate_if_missing": 0})
+	def test_remove_rate_rule_without_item_price(self):
+		for has_item_price in (False, True):
+			item = make_item(
+				f"_Test Rate Rule Removal {has_item_price}", {"is_stock_item": 0, "stock_uom": "Nos"}
+			).name
+			rule = frappe.get_doc(
+				doctype="Pricing Rule",
+				title="Rate rule removal",
+				company="_Test Company",
+				currency="INR",
+				selling=1,
+				apply_on="Item Code",
+				items=[{"item_code": item}],
+				price_or_product_discount="Price",
+				rate_or_discount="Rate",
+				rate=40,
+				min_qty=5,
+				applicable_for="Customer",
+				customer="_Test Customer",
+			).insert()
+			if has_item_price:
+				frappe.get_doc(
+					doctype="Item Price", item_code=item, price_list="_Test Price List", price_list_rate=60
+				).insert()
+
+			for changed_field in ("customer", "qty"):
+				with self.subTest(has_item_price=has_item_price, changed_field=changed_field):
+					order = make_sales_order(
+						item_code=item, qty=5, selling_price_list="_Test Price List", do_not_submit=True
+					)
+					self.assertEqual(order.items[0].rate, 40)
+					self.assertEqual(frappe.parse_json(order.items[0].pricing_rules), [rule.name])
+					self.assertEqual(frappe.db.count("Item Price", {"item_code": item}), int(has_item_price))
+					if changed_field == "customer":
+						order.customer = "_Test Customer 1"
+						order.customer_address = None
+						order.shipping_address_name = None
+						order.contact_person = None
+					else:
+						order.items[0].qty = 1
+
+					args = order.as_dict()
+					args.price_list = order.selling_price_list
+					result = apply_price_list(frappe.as_json(args), doc=frappe.as_json(order))["children"][0]
+					self.assertFalse(result.pricing_rules)
+					self.assertEqual(result.rate, 60 if has_item_price else 40)
+					order.items[0].update(result)
+					order.save().reload()
+					self.assertFalse(order.items[0].pricing_rules)
+					self.assertEqual(order.items[0].rate, 60 if has_item_price else 40)
+					order.submit()
+					self.assertFalse(order.items[0].pricing_rules)
+					order.cancel()
+
+	@change_settings("Stock Settings", {"auto_insert_price_list_rate_if_missing": 0})
+	def test_replace_rate_rule_without_item_price(self):
+		item = make_item("_Test Rate Rule Replacement", {"is_stock_item": 0, "stock_uom": "Nos"}).name
+		frappe.get_doc(
+			doctype="Pricing Rule",
+			title="Customer rate",
+			company="_Test Company",
+			currency="INR",
+			selling=1,
+			apply_on="Item Code",
+			items=[{"item_code": item}],
+			price_or_product_discount="Price",
+			rate_or_discount="Rate",
+			rate=40,
+			applicable_for="Customer",
+			customer="_Test Customer",
+		).insert()
+		replacement = frappe.get_doc(
+			doctype="Pricing Rule",
+			title="Customer discount",
+			company="_Test Company",
+			currency="INR",
+			selling=1,
+			apply_on="Item Code",
+			items=[{"item_code": item}],
+			price_or_product_discount="Price",
+			rate_or_discount="Discount Percentage",
+			discount_percentage=10,
+			applicable_for="Customer",
+			customer="_Test Customer 1",
+		).insert()
+		for discount_type in ("Discount Percentage", "Discount Amount"):
+			with self.subTest(discount_type=discount_type):
+				replacement.rate_or_discount = discount_type
+				replacement.discount_amount = 4 if discount_type == "Discount Amount" else 0
+				replacement.save()
+				order = make_sales_order(item_code=item, qty=1, do_not_submit=True)
+				self.assertEqual(order.items[0].rate, 40)
+				self.assertFalse(frappe.db.exists("Item Price", {"item_code": item}))
+				order.customer = "_Test Customer 1"
+				order.customer_address = None
+				order.shipping_address_name = None
+				order.contact_person = None
+				args = order.as_dict()
+				args.price_list = order.selling_price_list
+				result = apply_price_list(frappe.as_json(args), doc=frappe.as_json(order))["children"][0]
+				self.assertEqual(result.price_list_rate, 40)
+				self.assertEqual(result.discount_amount, 4)
+				order.items[0].update(result)
+				order.save().reload()
+				self.assertEqual(order.items[0].price_list_rate, 40)
+				self.assertEqual(order.items[0].rate, 36)
+				self.assertEqual(frappe.parse_json(order.items[0].pricing_rules), [replacement.name])
+				order.submit()
+				self.assertEqual(order.grand_total, 36)
+				order.cancel()
+
+	def test_rate_rule_keeps_manual_discount_on_save(self):
+		item = make_item("_Test Rate Rule Manual Discount", {"is_stock_item": 0}).name
+		make_pricing_rule(selling=1, item_code=item, rate_or_discount="Rate", rate=40)
+		order = make_sales_order(item_code=item, qty=1, do_not_submit=True)
+		self.assertEqual(order.items[0].rate, 40)
+
+		# the form sends a typed discount as its amount, with the percentage worked out from it
+		order.items[0].discount_percentage = 25
+		order.items[0].discount_amount = 10
+		order.items[0].rate = 30
+		order.save().reload()
+
+		self.assertEqual(order.items[0].price_list_rate, 40)
+		self.assertEqual(order.items[0].discount_amount, 10)
+		self.assertEqual(order.items[0].rate, 30)
+
 
 test_dependencies = ["Campaign"]
+
+
+def make_invoice_with_rate(rate, **args):
+	si = create_sales_invoice(do_not_save=True, **args)
+	si.items[0].price_list_rate = 1000
+	si.items[0].rate = rate
+	si.payment_schedule = []
+	frappe.clear_messages()
+	si.insert(ignore_permissions=True)
+	return si
+
+
+def has_unapplied_rule_warning():
+	return any("user has not applied the rule" in log["message"] for log in frappe.get_message_log())
+
+
+def get_pricing_details_for_row(doc, row):
+	from erpnext.accounts.doctype.pricing_rule.pricing_rule import apply_pricing_rule
+
+	args = {
+		"doctype": doc.doctype,
+		"name": doc.name,
+		"company": doc.company,
+		"customer": doc.customer,
+		"currency": doc.currency,
+		"conversion_rate": doc.conversion_rate,
+		"price_list": doc.selling_price_list,
+		"plc_conversion_rate": 1,
+		"transaction_date": doc.posting_date,
+		"items": [{**row.as_dict(), "child_docname": row.name}],
+	}
+	return frappe._dict(apply_pricing_rule(args, doc=doc.as_dict())[0])
 
 
 def make_pricing_rule(**args):
@@ -1596,6 +2274,47 @@ def delete_existing_pricing_rules():
 		"Pricing Rule Brand",
 	]:
 		frappe.db.sql(f"delete from `tab{doctype}`")
+
+
+def make_box_item_with_pricing_rule(**rule_fields):
+	"""Item in Nos with a Box of 100, so 0.57 Box is 56.99999999999999 Nos."""
+	item = make_item(properties={"stock_uom": "Nos"}, uoms=[{"uom": "Box", "conversion_factor": 100}])
+	make_item_price(item.name, "_Test Price List", 100)
+	frappe.get_doc(
+		{
+			"doctype": "Pricing Rule",
+			"title": frappe.generate_hash(length=10),
+			"company": "_Test Company",
+			"currency": "INR",
+			"selling": 1,
+			"apply_on": "Item Code",
+			"price_or_product_discount": "Price",
+			"rate_or_discount": "Discount Percentage",
+			"discount_percentage": 10,
+			"items": [{"item_code": item.name, "uom": rule_fields.pop("uom", None)}],
+			**rule_fields,
+		}
+	).insert()
+	return item
+
+
+def get_box_item_details(item_code):
+	return get_item_details(
+		frappe._dict(
+			item_code=item_code,
+			company="_Test Company",
+			price_list="_Test Price List",
+			currency="INR",
+			doctype="Sales Order",
+			conversion_rate=1,
+			price_list_currency="INR",
+			plc_conversion_rate=1,
+			order_type="Sales",
+			customer="_Test Customer",
+			uom="Box",
+			qty=0.57,
+		)
+	)
 
 
 def make_item_price(item, price_list_name, item_price):

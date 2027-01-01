@@ -5,15 +5,20 @@
 import frappe
 from frappe import _
 from frappe.model.document import Document
-from frappe.utils import cstr, flt, formatdate, get_link_to_form, getdate
+from frappe.utils import cint, cstr, flt, formatdate, get_link_to_form, getdate
 
 from erpnext.accounts.doctype.accounting_dimension.accounting_dimension import (
 	get_checks_for_pl_and_bs_accounts,
 )
-from erpnext.assets.doctype.asset.asset import get_asset_value_after_depreciation
-from erpnext.assets.doctype.asset.depreciation import get_depreciation_accounts
+from erpnext.assets.doctype.asset.asset import _get_asset_value_after_depreciation
+from erpnext.assets.doctype.asset.depreciation import (
+	_make_depreciation_entry,
+	get_depreciation_accounts,
+	get_last_depreciation_date,
+)
 from erpnext.assets.doctype.asset_activity.asset_activity import add_asset_activity
 from erpnext.assets.doctype.asset_depreciation_schedule.asset_depreciation_schedule import (
+	get_asset_depr_schedule_doc,
 	make_new_active_asset_depr_schedules_and_cancel_current_ones,
 )
 
@@ -42,11 +47,64 @@ class AssetValueAdjustment(Document):
 	# end: auto-generated types
 
 	def validate(self):
+		self.validate_asset_submitted()
+		self.validate_asset_not_disposed()
 		self.validate_date()
+		self.validate_due_depreciation_is_posted()
+		self.validate_new_asset_value()
 		self.set_current_asset_value()
 		self.set_difference_amount()
+		self.validate_finance_book()
+
+	def before_cancel(self):
+		self.validate_asset_not_disposed()
+		self.validate_asset_not_split()
+
+	def validate_asset_not_split(self):
+		# self.modified is already the cancel time here; the stored value is the submission time
+		submitted_on = frappe.db.get_value(self.doctype, self.name, "modified")
+		split_asset = frappe.db.get_value(
+			"Asset", {"split_from": self.asset, "creation": (">", submitted_on)}, "name"
+		)
+		if split_asset:
+			frappe.throw(
+				_(
+					"Asset {0} was split into Asset {1} after this adjustment, so it cannot be cancelled. Adjust the value of each asset instead."
+				).format(get_link_to_form("Asset", self.asset), get_link_to_form("Asset", split_asset)),
+				title=_("Asset Split"),
+			)
+
+	def validate_finance_book(self):
+		if self.finance_book or not frappe.db.get_value("Asset", self.asset, "calculate_depreciation"):
+			return
+
+		# The adjustment updates only the matching book row, but its GL entries without a book apply to all books
+		if frappe.db.exists(
+			"Asset Finance Book",
+			{"parent": self.asset, "parenttype": "Asset", "finance_book": ["is", "set"]},
+		):
+			frappe.throw(
+				_("Select a Finance Book, as Asset {0} has named finance books").format(
+					get_link_to_form("Asset", self.asset)
+				),
+				title=_("Missing Finance Book"),
+			)
+
+	def validate_asset_submitted(self):
+		if frappe.db.get_value("Asset", self.asset, "docstatus") != 1:
+			frappe.throw(_("Asset {0} must be submitted").format(get_link_to_form("Asset", self.asset)))
+
+	def validate_asset_not_disposed(self):
+		status, disposal_date = frappe.db.get_value("Asset", self.asset, ["status", "disposal_date"])
+		if disposal_date or status in ("Sold", "Scrapped", "Capitalized"):
+			frappe.throw(
+				_("Asset {0} is disposed, its value cannot be adjusted").format(
+					get_link_to_form("Asset", self.asset)
+				)
+			)
 
 	def on_submit(self):
+		self.post_due_depreciation()
 		self.make_depreciation_entry()
 		self.update_asset(self.new_asset_value)
 		add_asset_activity(
@@ -76,12 +134,65 @@ class AssetValueAdjustment(Document):
 				title=_("Incorrect Date"),
 			)
 
+		last_depreciation_date = get_last_depreciation_date(self.asset, self.finance_book)
+		if last_depreciation_date and getdate(self.date) < last_depreciation_date:
+			frappe.throw(
+				_(
+					"Asset Value Adjustment cannot be posted before the last depreciation entry dated {0}"
+				).format(formatdate(last_depreciation_date)),
+				title=_("Incorrect Date"),
+			)
+
+	def validate_due_depreciation_is_posted(self):
+		# With automatic booking the due rows are posted on submit
+		if not cint(
+			frappe.get_single_value("Accounts Settings", "book_asset_depreciation_entry_automatically")
+		):
+			self.throw_if_due_depreciation_is_unposted()
+
+	def throw_if_due_depreciation_is_unposted(self):
+		if self.get_unposted_due_depreciation():
+			frappe.throw(
+				_("Post the depreciation entries of Asset {0} due on or before {1} first").format(
+					get_link_to_form("Asset", self.asset), formatdate(self.date)
+				),
+				title=_("Unposted Depreciation"),
+			)
+
+	def validate_new_asset_value(self):
+		if flt(self.new_asset_value) < 0:
+			frappe.throw(_("New Asset Value cannot be negative"))
+
 	def set_difference_amount(self):
 		self.difference_amount = flt(self.new_asset_value - self.current_asset_value)
 
+	@frappe.whitelist()
 	def set_current_asset_value(self):
-		if not self.current_asset_value and self.asset:
-			self.current_asset_value = get_asset_value_after_depreciation(self.asset, self.finance_book)
+		if self.asset:
+			due_depreciation = sum(row.depreciation_amount for row in self.get_unposted_due_depreciation())
+			self.current_asset_value = flt(
+				_get_asset_value_after_depreciation(self.asset, self.finance_book) - due_depreciation,
+				self.precision("current_asset_value"),
+			)
+
+	def get_unposted_due_depreciation(self):
+		schedule = get_asset_depr_schedule_doc(self.asset, "Active", self.finance_book)
+		if not schedule:
+			return []
+
+		return [
+			row
+			for row in schedule.depreciation_schedule
+			if not row.journal_entry and getdate(row.schedule_date) <= getdate(self.date)
+		]
+
+	def post_due_depreciation(self):
+		# As on disposal, so the due rows are not rebuilt from the new value and posted after it
+		if due_rows := self.get_unposted_due_depreciation():
+			_make_depreciation_entry(due_rows[0].parent, self.date)
+
+		# A Journal Entry workflow leaves the depreciation entries in draft
+		self.throw_if_due_depreciation_is_unposted()
 
 	def make_depreciation_entry(self):
 		asset = frappe.get_doc("Asset", self.asset)
@@ -135,21 +246,15 @@ class AssetValueAdjustment(Document):
 		accounting_dimensions = get_checks_for_pl_and_bs_accounts()
 
 		for dimension in accounting_dimensions:
-			if dimension.get("mandatory_for_bs"):
-				credit_entry.update(
-					{
-						dimension["fieldname"]: self.get(dimension["fieldname"])
-						or dimension.get("default_dimension")
-					}
-				)
+			value = self.get(dimension["fieldname"])
+			# Dimension defaults and mandatory flags are set per company; explicit values always apply
+			is_own_company = dimension.get("company") == self.company
 
-			if dimension.get("mandatory_for_pl"):
-				debit_entry.update(
-					{
-						dimension["fieldname"]: self.get(dimension["fieldname"])
-						or dimension.get("default_dimension")
-					}
-				)
+			if value or (is_own_company and dimension.get("mandatory_for_bs")):
+				credit_entry[dimension["fieldname"]] = value or dimension.get("default_dimension")
+
+			if value or (is_own_company and dimension.get("mandatory_for_pl")):
+				debit_entry[dimension["fieldname"]] = value or dimension.get("default_dimension")
 
 		je.append("accounts", credit_entry)
 		je.append("accounts", debit_entry)
@@ -183,6 +288,7 @@ class AssetValueAdjustment(Document):
 				get_link_to_form(self.get("doctype"), self.get("name")),
 			)
 		elif self.docstatus == 2:
+			asset_value = asset.get_value_after_depreciation(self.finance_book)
 			notes = _(
 				"This schedule was created when Asset {0}'s Asset Value Adjustment {1} was cancelled."
 			).format(
@@ -207,21 +313,29 @@ class AssetValueAdjustment(Document):
 		if asset.calculate_depreciation:
 			for row in asset.finance_books:
 				if cstr(row.finance_book) == cstr(self.finance_book):
-					salvage_value_adjustment = (
-						self.get_adjusted_salvage_value_amount(row, difference_amount) or 0
-					)
+					salvage_value_adjustment = self.get_adjusted_salvage_value_amount(row, difference_amount)
 					row.expected_value_after_useful_life += salvage_value_adjustment
 					row.value_after_depreciation = row.value_after_depreciation + flt(difference_amount)
+					row.value_adjustment_amount = flt(row.value_adjustment_amount) + flt(difference_amount)
 					row.db_update()
+		else:
+			asset.value_adjustment_amount = flt(asset.value_adjustment_amount) + flt(difference_amount)
 
-		asset.value_after_depreciation += flt(difference_amount)
+		if self.adjusts_default_finance_book(asset):
+			asset.value_after_depreciation += flt(difference_amount)
+
 		asset.db_update()
 		return asset
 
+	def adjusts_default_finance_book(self, asset):
+		if not asset.calculate_depreciation:
+			return True
+
+		default_book = asset.finance_books[asset.get_default_finance_book_idx() or 0]
+		return cstr(default_book.finance_book) == cstr(self.finance_book)
+
 	def get_adjusted_salvage_value_amount(self, row, difference_amount):
-		if row.expected_value_after_useful_life:
-			salvage_value_adjustment = (difference_amount * row.salvage_value_percentage) / 100
-			return flt(salvage_value_adjustment if self.docstatus == 1 else -1 * salvage_value_adjustment)
+		return flt((difference_amount * row.salvage_value_percentage) / 100)
 
 
 @frappe.whitelist()

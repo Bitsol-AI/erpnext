@@ -15,6 +15,7 @@ frappe.ui.form.on("Supplier", {
 					root_type: "Liability",
 					company: d.company,
 					is_group: 0,
+					account_currency: erpnext.utils.get_party_account_currency(doc, d.company),
 				},
 			};
 		});
@@ -22,11 +23,12 @@ frappe.ui.form.on("Supplier", {
 		frm.set_query("advance_account", "accounts", function (doc, cdt, cdn) {
 			let d = locals[cdt][cdn];
 			return {
+				query: "erpnext.controllers.queries.get_party_advance_accounts",
 				filters: {
-					account_type: "Payable",
-					root_type: "Asset",
+					party_type: doc.doctype,
 					company: d.company,
-					is_group: 0,
+					account: d.account,
+					party_currency: doc.default_currency,
 				},
 			};
 		});
@@ -139,14 +141,6 @@ frappe.ui.form.on("Supplier", {
 			// indicators
 			erpnext.utils.set_party_dashboard_indicators(frm);
 		}
-
-		frm.set_query("supplier_group", () => {
-			return {
-				filters: {
-					is_group: 0,
-				},
-			};
-		});
 	},
 	get_supplier_group_details: function (frm) {
 		frappe.call({

@@ -6,16 +6,18 @@ frappe.provide("erpnext.utils");
 const SALES_DOCTYPES = ["Quotation", "Sales Order", "Delivery Note", "Sales Invoice"];
 const PURCHASE_DOCTYPES = ["Supplier Quotation", "Purchase Order", "Purchase Receipt", "Purchase Invoice"];
 
+erpnext.utils.get_party_account_currency = function (party, company) {
+	// the server allows only accounts in the billing currency, or in the company currency without one
+	return party.default_currency || erpnext.get_currency(company);
+};
+
 erpnext.utils.get_party_details = function (frm, method, args, callback) {
 	if (!method) {
 		method = "erpnext.accounts.party.get_party_details";
 	}
 
 	if (!args) {
-		if (
-			(frm.doctype != "Purchase Order" && frm.doc.customer) ||
-			(frm.doc.party_name && ["Quotation", "Opportunity"].includes(frm.doc.doctype))
-		) {
+		if (has_customer_party(frm)) {
 			let party_type = "Customer";
 			if (frm.doc.quotation_to && ["Lead", "Prospect", "CRM Deal"].includes(frm.doc.quotation_to)) {
 				party_type = frm.doc.quotation_to;
@@ -24,14 +26,14 @@ erpnext.utils.get_party_details = function (frm, method, args, callback) {
 			args = {
 				party: frm.doc.customer || frm.doc.party_name,
 				party_type: party_type,
-				price_list: frm.doc.selling_price_list,
+				price_list: frappe.defaults.get_default("selling_price_list"),
 			};
 		} else if (frm.doc.supplier) {
 			args = {
 				party: frm.doc.supplier,
 				party_type: "Supplier",
 				bill_date: frm.doc.bill_date,
-				price_list: frm.doc.buying_price_list,
+				price_list: frappe.defaults.get_default("buying_price_list"),
 			};
 		}
 
@@ -81,7 +83,7 @@ erpnext.utils.get_party_details = function (frm, method, args, callback) {
 		if (
 			!erpnext.utils.validate_mandatory(
 				frm,
-				"Posting / Transaction Date",
+				__("Posting / Transaction Date"),
 				args.posting_date,
 				args.party_type == "Customer" ? "customer" : "supplier"
 			)
@@ -92,7 +94,7 @@ erpnext.utils.get_party_details = function (frm, method, args, callback) {
 	if (
 		!erpnext.utils.validate_mandatory(
 			frm,
-			"Company",
+			__("Company"),
 			frm.doc.company,
 			args.party_type == "Customer" ? "customer" : "supplier"
 		)
@@ -100,7 +102,15 @@ erpnext.utils.get_party_details = function (frm, method, args, callback) {
 		return;
 	}
 
-	args.currency = frm.doc.currency;
+	// a new party starts from its own defaults, not the previous party's currency, price list and taxes
+	if (frm.doc.__details_party == args.party) {
+		args.currency = frm.doc.currency;
+	} else {
+		args.price_list = frappe.defaults.get_default(
+			args.party_type == "Supplier" ? "buying_price_list" : "selling_price_list"
+		);
+		args.fallback_tax_template = 1;
+	}
 	args.company = frm.doc.company;
 	args.doctype = frm.doc.doctype;
 	frappe.call({
@@ -109,11 +119,26 @@ erpnext.utils.get_party_details = function (frm, method, args, callback) {
 		callback: function (r) {
 			if (r.message) {
 				frm.supplier_tds = r.message.supplier_tds;
+				const taxes_and_charges = frm.doc.taxes_and_charges;
+				frm.doc.__details_party = args.party;
 				frm.updating_party_details = true;
 				frappe.run_serially([
 					() => frm.set_value(r.message),
 					() => {
 						frm.updating_party_details = false;
+						// no template for the new party, so the previous one's rows go too
+						if (
+							taxes_and_charges &&
+							!frm.doc.taxes_and_charges &&
+							frm.cscript.calculate_taxes_and_totals
+						) {
+							// the shipping rule's row is not from the template
+							frm.set_value(
+								"taxes",
+								(frm.doc.taxes || []).filter((tax) => tax.set_by_shipping_rule)
+							);
+							frm.cscript.calculate_taxes_and_totals();
+						}
 						if (callback) callback();
 						frm.refresh();
 						erpnext.utils.add_item(frm);
@@ -122,6 +147,13 @@ erpnext.utils.get_party_details = function (frm, method, args, callback) {
 			}
 		},
 	});
+};
+
+// the party whose currency, price list and taxes the doc carries
+erpnext.utils.set_details_party = function (frm) {
+	frm.doc.__details_party = has_customer_party(frm)
+		? frm.doc.customer || frm.doc.party_name
+		: frm.doc.supplier;
 };
 
 erpnext.utils.add_item = function (frm) {
@@ -177,7 +209,7 @@ erpnext.utils.set_taxes_from_address = function (
 		if (
 			!erpnext.utils.validate_mandatory(
 				frm,
-				"Lead / Customer / Supplier",
+				__("Lead / Customer / Supplier"),
 				frm.doc.customer || frm.doc.supplier || frm.doc.lead || frm.doc.party_name,
 				triggered_from_field
 			)
@@ -188,7 +220,7 @@ erpnext.utils.set_taxes_from_address = function (
 		if (
 			!erpnext.utils.validate_mandatory(
 				frm,
-				"Posting / Transaction Date",
+				__("Posting / Transaction Date"),
 				frm.doc.posting_date || frm.doc.transaction_date,
 				triggered_from_field
 			)
@@ -199,12 +231,16 @@ erpnext.utils.set_taxes_from_address = function (
 		return;
 	}
 
+	const [party_type, party] = address_party(frm, billing_address_field);
+
 	frappe.call({
 		method: "erpnext.accounts.party.get_address_tax_category",
 		args: {
-			tax_category: frm.doc.tax_category,
 			billing_address: frm.doc[billing_address_field],
 			shipping_address: frm.doc[shipping_address_field],
+			party_type,
+			party,
+			pos_profile: frm.doc.is_pos ? frm.doc.pos_profile : "",
 		},
 		callback: function (r) {
 			if (!r.exc) {
@@ -220,14 +256,14 @@ erpnext.utils.set_taxes_from_address = function (
 
 erpnext.utils.set_taxes = function (frm, triggered_from_field) {
 	if (frappe.meta.get_docfield(frm.doc.doctype, "taxes")) {
-		if (!erpnext.utils.validate_mandatory(frm, "Company", frm.doc.company, triggered_from_field)) {
+		if (!erpnext.utils.validate_mandatory(frm, __("Company"), frm.doc.company, triggered_from_field)) {
 			return;
 		}
 
 		if (
 			!erpnext.utils.validate_mandatory(
 				frm,
-				"Lead / Customer / Supplier",
+				__("Lead / Customer / Supplier"),
 				frm.doc.customer || frm.doc.supplier || frm.doc.lead || frm.doc.party_name,
 				triggered_from_field
 			)
@@ -238,7 +274,7 @@ erpnext.utils.set_taxes = function (frm, triggered_from_field) {
 		if (
 			!erpnext.utils.validate_mandatory(
 				frm,
-				"Posting / Transaction Date",
+				__("Posting / Transaction Date"),
 				frm.doc.posting_date || frm.doc.transaction_date,
 				triggered_from_field
 			)
@@ -253,7 +289,7 @@ erpnext.utils.set_taxes = function (frm, triggered_from_field) {
 	if (frm.doc.lead) {
 		party_type = "Lead";
 		party = frm.doc.lead;
-	} else if (frm.doc.customer) {
+	} else if (frm.doctype != "Purchase Order" && frm.doc.customer) {
 		party_type = "Customer";
 		party = frm.doc.customer;
 	} else if (frm.doc.supplier) {
@@ -278,9 +314,9 @@ erpnext.utils.set_taxes = function (frm, triggered_from_field) {
 			customer_group: frm.doc.customer_group,
 			supplier_group: frm.doc.supplier_group,
 			tax_category: frm.doc.tax_category,
-			billing_address:
-				frm.doc.customer || frm.doc.lead ? frm.doc.customer_address : frm.doc.supplier_address,
-			shipping_address: frm.doc.shipping_address_name,
+			billing_address: party_type === "Supplier" ? frm.doc.supplier_address : frm.doc.customer_address,
+			shipping_address:
+				party_type === "Supplier" ? frm.doc.dispatch_address : frm.doc.shipping_address_name,
 		},
 		callback: function (r) {
 			if (r.message) {
@@ -293,26 +329,48 @@ erpnext.utils.set_taxes = function (frm, triggered_from_field) {
 erpnext.utils.get_contact_details = function (frm) {
 	if (frm.updating_party_details) return;
 
-	if (frm.doc["contact_person"]) {
-		frappe.call({
-			method: "frappe.contacts.doctype.contact.contact.get_contact_details",
-			args: { contact: frm.doc.contact_person },
-			callback: function (r) {
-				if (r.message) frm.set_value(r.message);
-			},
-		});
-	} else {
-		frm.set_value({
-			contact_person: "",
-			contact_display: "",
-			contact_email: "",
-			contact_mobile: "",
-			contact_phone: "",
-			contact_designation: "",
-			contact_department: "",
-		});
+	if (!frm.doc.contact_person) {
+		reset_contact_fields(frm);
+		return;
 	}
+
+	frappe.call({
+		method: "frappe.contacts.doctype.contact.contact.get_contact_details",
+		args: { contact: frm.doc.contact_person },
+		callback: function (r) {
+			if (r.message) frm.set_value(r.message);
+		},
+	});
 };
+
+erpnext.utils.get_employee_contact_details = function (frm) {
+	if (frm.updating_party_details || frm.doc.party_type !== "Employee") return;
+
+	if (!frm.doc.party) {
+		reset_contact_fields(frm);
+		return;
+	}
+
+	frappe.call({
+		method: "erpnext.setup.doctype.employee.employee.get_contact_details",
+		args: { employee: frm.doc.party },
+		callback: function (r) {
+			if (r.message) frm.set_value(r.message);
+		},
+	});
+};
+
+function reset_contact_fields(frm) {
+	frm.set_value({
+		contact_person: "",
+		contact_display: "",
+		contact_email: "",
+		contact_mobile: "",
+		contact_phone: "",
+		contact_designation: "",
+		contact_department: "",
+	});
+}
 
 erpnext.utils.validate_mandatory = function (frm, label, value, trigger_on) {
 	if (!value) {
@@ -356,3 +414,20 @@ erpnext.utils.get_shipping_address = function (frm, callback) {
 		frappe.msgprint(__("Select company first"));
 	}
 };
+
+function has_customer_party(frm) {
+	return (
+		(frm.doctype != "Purchase Order" && frm.doc.customer) ||
+		(frm.doc.party_name && ["Quotation", "Opportunity"].includes(frm.doc.doctype))
+	);
+}
+
+function address_party(frm, billing_address_field) {
+	if (billing_address_field === "supplier_address") {
+		return ["Supplier", frm.doc.supplier];
+	}
+	if (frm.doc.quotation_to) {
+		return [frm.doc.quotation_to, frm.doc.party_name];
+	}
+	return ["Customer", frm.doc.customer];
+}

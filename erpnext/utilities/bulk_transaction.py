@@ -6,7 +6,7 @@ from frappe import _
 from frappe.utils import get_link_to_form, today
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def transaction_processing(data, from_doctype, to_doctype):
 	frappe.has_permission(from_doctype, "read", throw=True)
 	frappe.has_permission(to_doctype, "create", throw=True)
@@ -19,6 +19,15 @@ def transaction_processing(data, from_doctype, to_doctype):
 	skipped_records = [d for d in deserialized_data if d.get("status") in ("On Hold", "Closed")]
 
 	deserialized_data = [d for d in deserialized_data if d.get("status") not in ("On Hold", "Closed")]
+
+	# the checks above are doctype level and never consult User Permissions, so on their own they
+	# let a company-restricted caller convert another company's documents
+	for row in deserialized_data:
+		source_name = row.get("name")
+		if not source_name or not isinstance(source_name, str):
+			frappe.throw(_("Invalid name"), frappe.PermissionError)
+
+		frappe.has_permission(from_doctype, "read", source_name, throw=True)
 
 	length_of_data = len(deserialized_data)
 
@@ -50,6 +59,7 @@ def transaction_processing(data, from_doctype, to_doctype):
 
 @frappe.whitelist()
 def retry(date: str | None = None):
+	frappe.only_for("System Manager")
 	if not date:
 		date = today()
 
@@ -57,7 +67,7 @@ def retry(date: str | None = None):
 		failed_docs = frappe.db.get_all(
 			"Bulk Transaction Log Detail",
 			filters={"date": date, "transaction_status": "Failed", "retried": 0},
-			fields=["name", "transaction_name", "from_doctype", "to_doctype"],
+			fields=["name", "transaction_name", "from_doctype", "to_doctype", "creation"],
 		)
 		if not failed_docs:
 			frappe.msgprint(_("There are no Failed transactions"))
@@ -76,6 +86,10 @@ def retry(date: str | None = None):
 def retry_failed_transactions(failed_docs: list | None):
 	if failed_docs:
 		for log in failed_docs:
+			if succeeded_since(log):
+				update_log(log.name, "Failed", 1)
+				continue
+
 			try:
 				frappe.db.savepoint("before_creation_state")
 				task(log.transaction_name, log.from_doctype, log.to_doctype)
@@ -84,6 +98,22 @@ def retry_failed_transactions(failed_docs: list | None):
 				update_log(log.name, "Failed", 1, str(frappe.get_traceback(with_context=True)))
 			else:
 				update_log(log.name, "Success", 1)
+
+
+def succeeded_since(log: dict) -> bool:
+	"""Whether a later run already created the target for this failed log's source document."""
+	return bool(
+		frappe.db.exists(
+			"Bulk Transaction Log Detail",
+			{
+				"transaction_name": log.transaction_name,
+				"from_doctype": log.from_doctype,
+				"to_doctype": log.to_doctype,
+				"transaction_status": "Success",
+				"modified": [">", log.creation],
+			},
+		)
+	)
 
 
 def update_log(log_name, status, retried, err=None):
@@ -148,7 +178,6 @@ def task(doc_name, from_doctype, to_doctype):
 		},
 		"Supplier Quotation": {
 			"Purchase Order": supplier_quotation.make_purchase_order,
-			"Purchase Invoice": supplier_quotation.make_purchase_invoice,
 		},
 		"Purchase Order": {
 			"Purchase Invoice": purchase_order.make_purchase_invoice,
@@ -193,6 +222,7 @@ def create_log(doc_name, e, from_doctype, to_doctype, status, log_date=None, res
 
 
 def show_job_status(fail_count, deserialized_data_count, to_doctype):
+	# runs in a background job: without realtime, the message never reaches the user
 	if not fail_count:
 		frappe.msgprint(
 			_("Creation of <b><a href='/app/{0}'>{1}(s)</a></b> successful").format(
@@ -200,6 +230,7 @@ def show_job_status(fail_count, deserialized_data_count, to_doctype):
 			),
 			title="Successful",
 			indicator="green",
+			realtime=True,
 		)
 	elif fail_count != 0 and fail_count < deserialized_data_count:
 		frappe.msgprint(
@@ -209,6 +240,7 @@ def show_job_status(fail_count, deserialized_data_count, to_doctype):
 			).format(to_doctype),
 			title="Partially successful",
 			indicator="orange",
+			realtime=True,
 		)
 	else:
 		frappe.msgprint(
@@ -218,4 +250,5 @@ def show_job_status(fail_count, deserialized_data_count, to_doctype):
 			).format(to_doctype),
 			title="Failed",
 			indicator="red",
+			realtime=True,
 		)

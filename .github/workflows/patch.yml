@@ -136,7 +136,9 @@ jobs:
           update_to_version 14
 
           echo "Updating to latest version"
-          git -C "apps/frappe" checkout -q -f "${GITHUB_BASE_REF:-${GITHUB_REF##*/}}"
+          # install.sh clones Frappe's own repository here, which has no -dev branches
+          frappe_branch="${GITHUB_BASE_REF:-${GITHUB_REF##*/}}"
+          git -C "apps/frappe" checkout -q -f "${frappe_branch%-dev}"
           git -C "apps/erpnext" checkout -q -f "$GITHUB_SHA"
 
           pgrep honcho | xargs kill

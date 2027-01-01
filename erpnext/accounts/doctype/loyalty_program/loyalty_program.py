@@ -86,6 +86,8 @@ def get_loyalty_program_details_with_points(
 	include_expired_entry=False,
 	current_transaction_amount=0,
 ):
+	frappe.has_permission("Customer", doc=customer, throw=True)
+
 	lp_details = get_loyalty_program_details(customer, loyalty_program, company=company, silent=silent)
 	loyalty_program = frappe.get_doc("Loyalty Program", loyalty_program)
 	lp_details.update(
@@ -116,6 +118,10 @@ def get_loyalty_program_details(
 	silent=False,
 	include_expired_entry=False,
 ):
+	# authorise the customer, not the programme: a Loyalty Program check is read-only to System
+	# Manager and would deny every role that fills in the two calling forms.
+	frappe.has_permission("Customer", doc=customer, throw=True)
+
 	lp_details = frappe._dict()
 
 	if not loyalty_program:
@@ -137,6 +143,13 @@ def get_loyalty_program_details(
 
 @frappe.whitelist()
 def get_redeemption_factor(loyalty_program=None, customer=None):
+	# both call sites send only `loyalty_program`, so the calling form is the boundary; the customer branch stays guarded
+	if not (frappe.has_permission("Sales Invoice") or frappe.has_permission("POS Invoice")):
+		frappe.throw(_("Not permitted"), frappe.PermissionError)
+
+	if customer:
+		frappe.has_permission("Customer", doc=customer, throw=True)
+
 	customer_loyalty_program = None
 	if not loyalty_program:
 		customer_loyalty_program = frappe.db.get_value("Customer", customer, "loyalty_program")
@@ -148,7 +161,6 @@ def get_redeemption_factor(loyalty_program=None, customer=None):
 
 
 def validate_loyalty_points(ref_doc, points_to_redeem):
-	loyalty_program = None
 	posting_date = None
 
 	if ref_doc.doctype == "Sales Invoice":
@@ -156,10 +168,7 @@ def validate_loyalty_points(ref_doc, points_to_redeem):
 	else:
 		posting_date = today()
 
-	if hasattr(ref_doc, "loyalty_program") and ref_doc.loyalty_program:
-		loyalty_program = ref_doc.loyalty_program
-	else:
-		loyalty_program = frappe.db.get_value("Customer", ref_doc.customer, ["loyalty_program"])
+	loyalty_program = get_loyalty_program(ref_doc)
 
 	if (
 		loyalty_program
@@ -168,6 +177,9 @@ def validate_loyalty_points(ref_doc, points_to_redeem):
 		frappe.throw(_("The Loyalty Program isn't valid for the selected company"))
 
 	if loyalty_program and points_to_redeem:
+		if points_to_redeem < 0:
+			frappe.throw(_("Loyalty Points to redeem must be greater than 0."))
+
 		loyalty_program_details = get_loyalty_program_details_with_points(
 			ref_doc.customer, loyalty_program, posting_date, ref_doc.company
 		)
@@ -175,14 +187,13 @@ def validate_loyalty_points(ref_doc, points_to_redeem):
 		if points_to_redeem > loyalty_program_details.loyalty_points:
 			frappe.throw(_("You don't have enough Loyalty Points to redeem"))
 
-		loyalty_amount = flt(points_to_redeem * loyalty_program_details.conversion_factor)
+		loyalty_amount = get_loyalty_amount(loyalty_program, points_to_redeem)
 
 		total_amount = ref_doc.grand_total if ref_doc.is_rounded_total_disabled() else ref_doc.rounded_total
 		if loyalty_amount > total_amount:
 			frappe.throw(_("You can't redeem Loyalty Points having more value than the Total Amount."))
 
-		if not ref_doc.loyalty_amount and ref_doc.loyalty_amount != loyalty_amount:
-			ref_doc.loyalty_amount = loyalty_amount
+		ref_doc.loyalty_amount = loyalty_amount
 
 		if ref_doc.doctype == "Sales Invoice":
 			ref_doc.loyalty_program = loyalty_program
@@ -194,3 +205,14 @@ def validate_loyalty_points(ref_doc, points_to_redeem):
 
 		elif ref_doc.doctype == "Sales Order":
 			return loyalty_amount
+
+
+def get_loyalty_program(ref_doc):
+	return ref_doc.get("loyalty_program") or frappe.db.get_value(
+		"Customer", ref_doc.customer, "loyalty_program"
+	)
+
+
+def get_loyalty_amount(loyalty_program, points_to_redeem):
+	conversion_factor = frappe.get_cached_value("Loyalty Program", loyalty_program, "conversion_factor")
+	return flt(points_to_redeem * conversion_factor)
