@@ -651,6 +651,21 @@ class TestProject(FrappeTestCase):
 		self.assertEqual(frappe.db.count("Project Update", {"project": project.name}), 2)
 		self.assertEqual(sendmail.call_count, 2)
 
+	def test_reminder_subject(self):
+		from erpnext.projects.doctype.project.project import send_project_update_email_to_users
+
+		project = self._progress_project(frequency="Daily", daily_time_to_send="09:00:00")
+		with patch("frappe.sendmail") as sendmail:
+			send_project_update_email_to_users(project.name)
+			self.assertEqual(sendmail.call_args.kwargs["subject"], "Progress")
+
+			# projects that collected progress before the field existed have no subject
+			project.db_set("subject", None)
+			send_project_update_email_to_users(project.name)
+			self.assertEqual(
+				sendmail.call_args.kwargs["subject"], f"For project {project.name}, update your status"
+			)
+
 	def test_percent_complete_counts_cancelled_tasks_and_zero_weights(self):
 		for method in ("Task Progress", "Task Weight"):
 			project, tasks = self._project_with_tasks(method, 2)
