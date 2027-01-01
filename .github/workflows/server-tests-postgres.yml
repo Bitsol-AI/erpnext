@@ -103,6 +103,8 @@ jobs:
         env:
           DB: postgres
           TYPE: server
+          # hrms uses System Settings fields that only our frappe has
+          FRAPPE_USER: Bitsol-AI
 
       - name: Run Tests
         run: cd ~/frappe-bench/ && bench --site test_site run-parallel-tests --app erpnext --use-orchestrator

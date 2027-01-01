@@ -71,8 +71,9 @@ if [ "$TYPE" == "server" ]; then
     bench get-app https://github.com/Bitsol-AI/erpnext_fcm --skip-assets
     bench setup requirements --dev
     # Packages that hrms and fcm_notification import but do not declare. Listing frappe makes pip
-    # keep its version pins.
-    bench pip install -e ./apps/frappe firebase_admin google-apps-meet
+    # keep its version pins. dropbox 11, pinned by our frappe, needs pkg_resources, which
+    # setuptools 82 removed.
+    bench pip install -e ./apps/frappe "setuptools<82" firebase_admin google-apps-meet
 fi
 
 wait $wkpid
