@@ -71,6 +71,7 @@ class MaterialRequest(BuyingController):
 			"Transferred",
 			"Received",
 		]
+		task: DF.Link | None
 		tc_name: DF.Link | None
 		terms: DF.TextEditor | None
 		title: DF.Data | None

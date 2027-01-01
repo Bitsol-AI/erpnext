@@ -18,6 +18,7 @@
   "schedule_date",
   "buying_price_list",
   "amended_from",
+  "task",
   "warehouse_section",
   "scan_barcode",
   "last_scanned_warehouse",
@@ -361,13 +362,19 @@
    "fieldtype": "Data",
    "is_virtual": 1,
    "label": "Last Scanned Warehouse"
+  },
+  {
+   "fieldname": "task",
+   "fieldtype": "Link",
+   "label": "Task",
+   "options": "Task"
   }
  ],
  "icon": "fa fa-ticket",
  "idx": 70,
  "is_submittable": 1,
  "links": [],
- "modified": "2026-11-05 10:00:00.000000",
+ "modified": "2027-01-01 16:00:00.000000",
  "modified_by": "Administrator",
  "module": "Stock",
  "name": "Material Request",
