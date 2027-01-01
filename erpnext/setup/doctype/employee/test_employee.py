@@ -139,7 +139,10 @@ class TestEmployee(unittest.TestCase):
 			with as_user(hr_user):
 				for admin in admins:
 					self.assertRaises(frappe.PermissionError, new_employee(admin).insert)
-				new_employee(sales_user).insert()
+				employee = new_employee(sales_user)
+				# only HR Manager can set the date of birth
+				employee.flags.ignore_permlevel_for_fields = ["date_of_birth"]
+				employee.insert()
 
 	def test_hr_user_toggles_user_permission_only_for_non_admin_users(self):
 		from erpnext.tests.permission_test_utils import as_user, make_fenced_user
