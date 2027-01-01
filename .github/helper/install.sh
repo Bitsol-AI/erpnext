@@ -13,6 +13,8 @@ pip install frappe-bench
 githubbranch=${GITHUB_BASE_REF:-${GITHUB_REF##*/}}
 frappeuser=${FRAPPE_USER:-"frappe"}
 frappebranch=${FRAPPE_BRANCH:-$githubbranch}
+# Frappe's own repository has no -dev branches, only our fork does
+if [ "$frappeuser" == "frappe" ]; then frappebranch=${frappebranch%"-dev"}; fi
 # payments has no -hotfix or -dev branches
 releasebranch=${githubbranch%"-hotfix"}
 releasebranch=${releasebranch%"-dev"}
