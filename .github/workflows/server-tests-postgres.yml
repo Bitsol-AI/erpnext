@@ -46,7 +46,7 @@ jobs:
       - name: Setup Python
         uses: actions/setup-python@v2
         with:
-          python-version: '3.10'
+          python-version: '3.11'
 
       - name: Check for valid Python & Merge Conflicts
         run: |
@@ -103,6 +103,8 @@ jobs:
         env:
           DB: postgres
           TYPE: server
+          # hrms uses System Settings fields that only our frappe has
+          FRAPPE_USER: Bitsol-AI
 
       - name: Run Tests
         run: cd ~/frappe-bench/ && bench --site test_site run-parallel-tests --app erpnext --use-orchestrator

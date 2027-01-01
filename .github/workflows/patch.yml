@@ -45,7 +45,7 @@ jobs:
       - name: Setup Python
         uses: "actions/setup-python@v4"
         with:
-          python-version: '3.10'
+          python-version: '3.11'
 
       - name: Setup Node
         uses: actions/setup-node@v2
@@ -95,7 +95,7 @@ jobs:
           bash ${GITHUB_WORKSPACE}/.github/helper/install.sh
         env:
           DB: mariadb
-          TYPE: server
+          TYPE: patch
 
       - name: Run Patch Tests
         run: |
@@ -104,7 +104,7 @@ jobs:
           jq 'del(.install_apps)' ~/frappe-bench/sites/test_site/site_config.json > tmp.json
           mv tmp.json ~/frappe-bench/sites/test_site/site_config.json
 
-          wget https://erpnext.com/files/v13-erpnext.sql.gz
+          wget https://github.com/frappe/erpnext/releases/download/v13-baseline/v13-erpnext.sql.gz
           bench --site test_site --force restore ~/frappe-bench/v13-erpnext.sql.gz
 
           git -C "apps/frappe" remote set-url upstream https://github.com/frappe/frappe.git
@@ -127,7 +127,7 @@ jobs:
             pgrep honcho | xargs kill
             rm -rf ~/frappe-bench/env
             bench -v setup env
-            bench pip install -e ./apps/erpnext
+            bench pip install -e ./apps/erpnext -e ./apps/hrms
             bench start &>> ~/frappe-bench/bench_start.log &
 
             bench --site test_site migrate
@@ -142,7 +142,7 @@ jobs:
           pgrep honcho | xargs kill
           rm -rf ~/frappe-bench/env
           bench -v setup env
-          bench pip install -e ./apps/erpnext
+          bench pip install -e ./apps/erpnext -e ./apps/hrms
           bench start &>> ~/frappe-bench/bench_start.log &
 
           bench --site test_site migrate

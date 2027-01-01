@@ -15,7 +15,7 @@ on:
       user:
         description: 'Frappe Framework repository user (add your username for forks)'
         required: true
-        default: 'frappe'
+        default: 'Bitsol-AI'
         type: string
       branch:
         description: 'Frappe Framework branch'
@@ -113,7 +113,8 @@ jobs:
         env:
           DB: mariadb
           TYPE: server
-          FRAPPE_USER: ${{ github.event.inputs.user }}
+          # hrms uses System Settings fields that only our frappe has
+          FRAPPE_USER: ${{ github.event.inputs.user || 'Bitsol-AI' }}
           FRAPPE_BRANCH: ${{ github.event.inputs.branch }}
 
       - name: Run Tests
