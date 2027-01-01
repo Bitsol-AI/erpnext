@@ -4,7 +4,7 @@
  "docstatus": 0,
  "doctype": "Page",
  "idx": 0,
- "modified": "2025-06-26 16:11:44.054556",
+ "modified": "2027-01-01 16:00:00.000000",
  "modified_by": "Administrator",
  "module": "Projects",
  "name": "editable_project_upd",
@@ -19,6 +19,9 @@
   },
   {
    "role": "Projects Manager"
+  },
+  {
+   "role": "System Manager"
   }
  ],
  "script": null,
