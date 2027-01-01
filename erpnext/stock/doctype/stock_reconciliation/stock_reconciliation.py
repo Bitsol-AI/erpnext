@@ -8,12 +8,15 @@ from datetime import timedelta
 import frappe
 from frappe import _, bold, json, msgprint
 from frappe.model.docstatus import DocStatus
-from frappe.query_builder.functions import Sum
-from frappe.utils import add_to_date, cint, cstr, flt, get_datetime, now
+from frappe.permissions import get_allowed_docs_for_doctype, get_user_permissions
+from frappe.query_builder import Criterion
+from frappe.query_builder.functions import IfNull, Sum
+from frappe.utils import add_to_date, cint, cstr, flt, get_datetime, get_link_to_form, now
 from frappe.utils.data import DateTimeLikeObject
 
 import erpnext
-from erpnext.accounts.utils import get_company_default
+from erpnext import _refuse
+from erpnext.accounts.utils import _get_company_default
 from erpnext.controllers.stock_controller import StockController
 from erpnext.stock.doctype.batch.batch import get_available_batches
 from erpnext.stock.doctype.inventory_dimension.inventory_dimension import get_inventory_dimensions
@@ -25,7 +28,8 @@ from erpnext.stock.doctype.serial_and_batch_bundle.serial_and_batch_bundle impor
 )
 from erpnext.stock.doctype.serial_no.serial_no import get_serial_nos
 from erpnext.stock.doctype.stock_reconciliation_item.stock_reconciliation_item import StockReconciliationItem
-from erpnext.stock.utils import _get_incoming_rate, _get_stock_balance
+from erpnext.stock.get_item_details import get_conversion_factor
+from erpnext.stock.utils import _get_incoming_rate, _get_stock_balance, get_valuation_method
 from erpnext.stock.valuation_adjustment import ADJUSTMENT_ENTRY, AdjustmentEntry
 
 
@@ -78,6 +82,7 @@ class StockReconciliation(StockController):
 			self.validate_adjustment_entry()
 			return
 
+		self.validate_standard_cost_items()
 		self.validate_items_exist()
 		if not self.expense_account:
 			self.expense_account = frappe.get_cached_value(
@@ -86,10 +91,12 @@ class StockReconciliation(StockController):
 		if not self.cost_center:
 			self.cost_center = frappe.get_cached_value("Company", self.company, "cost_center")
 		self.validate_posting_time()
+		self.round_row_qty()
 		self.set_current_serial_and_batch_bundle()
 		self.set_new_serial_and_batch_bundle()
 		self.validate_duplicate_serial_and_batch_bundle("items")
 		self.remove_items_with_no_change()
+		self.validate_serial_and_batch_bundle()
 		self.validate_data()
 		self.change_row_indexes()
 		self.validate_expense_account()
@@ -149,11 +156,81 @@ class StockReconciliation(StockController):
 			self.repost_future_sle_and_gle()
 			return
 
+		self.set_standard_cost_from_reconciliation()
 		self.make_bundle_for_current_qty()
 		self.make_bundle_using_old_serial_batch_fields()
 		self.update_stock_ledger()
+		self.validate_future_batch_quantity()
 		self.make_gl_entries()
 		self.repost_future_sle_and_gle()
+
+	def validate_future_batch_quantity(self):
+		"""Block a batch this reconciliation lowers from going negative in later entries."""
+		for row in self.items:
+			if row.current_serial_and_batch_bundle:
+				frappe.get_doc(
+					"Serial and Batch Bundle", row.current_serial_and_batch_bundle
+				).validate_future_batch_quantity()
+
+	def set_standard_cost_from_reconciliation(self):
+		if self.flags.via_item_standard_cost:
+			return
+
+		from erpnext.stock.doctype.item_standard_cost.item_standard_cost import (
+			get_item_standard_rate,
+			has_item_standard_cost,
+		)
+
+		created = set()
+		for item in self.items:
+			if not item.item_code or item.item_code in created:
+				continue
+			if not is_standard_cost_item(item.item_code, self.company) or not flt(item.valuation_rate):
+				continue
+
+			if has_item_standard_cost(item.item_code, self.company):
+				standard_rate = get_item_standard_rate(item.item_code, self.company, self.posting_date)
+				precision = item.precision("valuation_rate")
+				if flt(item.valuation_rate, precision) == flt(standard_rate, precision):
+					# Rate unchanged: a plain quantity adjustment, valued at the existing standard rate.
+					continue
+
+			isc = frappe.new_doc("Item Standard Cost")
+			isc.item_code = item.item_code
+			isc.company = self.company
+			isc.effective_date = self.posting_date
+			isc.standard_rate = item.valuation_rate
+			isc.revaluation_entry = self.name
+			isc.insert()
+			isc.submit()
+			created.add(item.item_code)
+
+	def cancel_created_item_standard_cost(self):
+		if self.flags.via_item_standard_cost:
+			return
+
+		records = frappe.get_all(
+			"Item Standard Cost",
+			filters={
+				"revaluation_entry": self.name,
+				"docstatus": 1,
+				"creation": [">", self.creation],
+			},
+			fields=["name", "item_code", "company"],
+		)
+		for record in records:
+			isc = frappe.get_doc("Item Standard Cost", record.name)
+
+			# This runs after make_sle_on_cancel has already marked this reco's SLEs is_cancelled=1, so
+			# the only remaining activity on/after the effective date is genuine later stock (receipts,
+			# issues) valued at this standard rate. Skip those — cancelling would corrupt their valuation.
+			# Checking on-hand Bin qty instead would falsely skip a plain rate change, whose on-hand qty
+			# reverts on cancellation, silently leaving the standard rate out of sync with every SLE.
+			if isc.has_stock_activity_on_or_after_effective_date():
+				continue
+
+			isc.flags.from_source_reconciliation = True
+			isc.cancel()
 
 	def on_cancel(self):
 		self.ignore_linked_doctypes = (
@@ -161,6 +238,7 @@ class StockReconciliation(StockController):
 			"Stock Ledger Entry",
 			"Repost Item Valuation",
 			"Serial and Batch Bundle",
+			"Item Standard Cost",
 		)
 
 		if self.purpose == ADJUSTMENT_ENTRY:
@@ -176,6 +254,7 @@ class StockReconciliation(StockController):
 		self.make_gl_entries_on_cancel()
 		self.repost_future_sle_and_gle()
 		self.delete_auto_created_batches()
+		self.cancel_created_item_standard_cost()
 
 	def make_bundle_for_current_qty(self):
 		from erpnext.stock.serial_batch_bundle import SerialBatchCreation
@@ -217,6 +296,71 @@ class StockReconciliation(StockController):
 					}
 				)
 
+	def validate_standard_cost_items(self):
+		"""Validate the Standard Cost rows of the reconciliation.
+
+		For a Standard Cost item the valuation rate is owned by Item Standard Cost, so a reconciliation
+		is primarily a quantity adjustment (the value difference is booked to Stock Adjustment at the
+		standard rate). Two things it may do with the rate, handled on submit:
+		- opening entry (no Item Standard Cost yet): the entered rate sets the item's standard cost
+		  (set_standard_cost_for_opening_items);
+		- rate change (rate differs from the current standard): a new Item Standard Cost is created,
+		  which revalues on-hand stock (apply_standard_cost_rate_changes).
+
+		Here we only guard the inputs: an opening row needs a positive rate, and because a standard cost
+		is company-wide, all rows for the same item must carry the same rate."""
+		if self.flags.via_item_standard_cost:
+			return
+
+		from erpnext.stock.doctype.item_standard_cost.item_standard_cost import has_item_standard_cost
+
+		rates = {}
+		for item in self.items:
+			if not item.item_code or not is_standard_cost_item(item.item_code, self.company):
+				continue
+
+			if not has_item_standard_cost(item.item_code, self.company) and flt(item.valuation_rate) <= 0:
+				# Opening entry with no standard cost yet: there is no rate to value the stock at.
+				frappe.throw(
+					_(
+						"Row #{0}: Enter a Valuation Rate for Item {1} to set up its opening Standard Cost."
+					).format(item.idx, get_link_to_form("Item", item.item_code))
+				)
+
+			if flt(item.valuation_rate):
+				rate = flt(item.valuation_rate, item.precision("valuation_rate"))
+				if rates.setdefault(item.item_code, rate) != rate:
+					frappe.throw(
+						_(
+							"Row #{0}: Valuation Rate for Item {1} must be the same across all rows, as it is the item's company-wide Standard Cost."
+						).format(item.idx, get_link_to_form("Item", item.item_code))
+					)
+
+		for item_code, rate in rates.items():
+			self.validate_rate_change_covers_stocked_warehouses(item_code, rate)
+
+	def validate_rate_change_covers_stocked_warehouses(self, item_code, rate):
+		from erpnext.stock.doctype.item_standard_cost.item_standard_cost import (
+			get_item_standard_rate,
+			has_item_standard_cost,
+		)
+
+		if not has_item_standard_cost(item_code, self.company):
+			return
+
+		standard_rate = get_item_standard_rate(item_code, self.company, self.posting_date)
+		if flt(rate) == flt(standard_rate):
+			return
+
+		reco_warehouses = {row.warehouse for row in self.items if row.item_code == item_code}
+		missing = [wh for wh in get_stocked_warehouses(item_code, self.company) if wh not in reco_warehouses]
+		if missing:
+			frappe.throw(
+				_(
+					"The Standard Cost of Item {0} applies to the whole company. Add rows for warehouses {1} that hold its stock, or change the rate through Item Standard Cost."
+				).format(get_link_to_form("Item", item_code), ", ".join(frappe.bold(wh) for wh in missing))
+			)
+
 	def set_current_serial_and_batch_bundle(self, voucher_detail_no=None, save=False) -> None:
 		"""Set Serial and Batch Bundle for each item"""
 		for item in self.items:
@@ -238,11 +382,20 @@ class StockReconciliation(StockController):
 				and not item.reconcile_all_serial_batch
 				and not item.serial_and_batch_bundle
 			):
-				frappe.throw(
-					_("Row # {0}: Please add Serial and Batch Bundle for Item {1}").format(
-						item.idx, frappe.bold(item.item_code)
+				if item.batch_no or item.serial_no:
+					item.use_serial_batch_fields = 1
+				elif flt(item.qty) or (
+					# without a batch, remove_items_with_no_change reads the row as zero stock
+					item_details.has_batch_no
+					and (
+						not item.warehouse
+						or flt(self.get_balance_before_reconciliation(item).get("qty_after_transaction"))
 					)
-				)
+				):
+					self.throw_missing_serial_and_batch_bundle(item)
+				else:
+					# validate_serial_and_batch_bundle checks it once unchanged rows are removed
+					continue
 
 			if not item.reconcile_all_serial_batch and item.serial_and_batch_bundle:
 				bundle = self.get_bundle_for_specific_serial_batch(item)
@@ -285,7 +438,9 @@ class StockReconciliation(StockController):
 						}
 					)
 
-				if not item.valuation_rate:
+				# the form fills a zero rate for batch items, so keep zero only when it is allowed
+				keep_zero_rate = item.valuation_rate == 0 and item.allow_zero_valuation_rate
+				if not item.valuation_rate and not keep_zero_rate:
 					item.valuation_rate = item.current_valuation_rate
 				continue
 
@@ -391,6 +546,28 @@ class StockReconciliation(StockController):
 						"voucher_detail_no": voucher_detail_no,
 					}
 				)
+
+	def validate_serial_and_batch_bundle(self):
+		for item in self.items:
+			if (
+				item.use_serial_batch_fields
+				or item.reconcile_all_serial_batch
+				or item.serial_and_batch_bundle
+			):
+				continue
+
+			has_serial_no, has_batch_no = frappe.get_cached_value(
+				"Item", item.item_code, ["has_serial_no", "has_batch_no"]
+			)
+			if has_serial_no or has_batch_no:
+				self.throw_missing_serial_and_batch_bundle(item)
+
+	def throw_missing_serial_and_batch_bundle(self, item):
+		frappe.throw(
+			_("Row # {0}: Please add Serial and Batch Bundle for Item {1}").format(
+				item.idx, frappe.bold(item.item_code)
+			)
+		)
 
 	def get_bundle_for_specific_serial_batch(self, row) -> str:
 		from erpnext.stock.serial_batch_bundle import SerialBatchCreation
@@ -501,6 +678,16 @@ class StockReconciliation(StockController):
 
 		return False
 
+	def round_row_qty(self):
+		"""Leave a blank qty (the current qty) blank, and a negative one unrounded for validate_data to reject."""
+		for item in self.items:
+			if item.qty in ("", None):
+				continue
+
+			item.qty = flt(item.qty)
+			if item.qty > 0:
+				item.qty = flt(item.qty, item.precision("qty"))
+
 	def set_new_bundle_from_current(self, item):
 		current_doc = frappe.get_doc("Serial and Batch Bundle", item.current_serial_and_batch_bundle)
 		if item.qty in ("", None):
@@ -589,6 +776,12 @@ class StockReconciliation(StockController):
 
 				return True
 
+			if item.serial_and_batch_bundle and not item.reconcile_all_serial_batch:
+				# none of the selected serial and batch nos are in stock
+				item.current_qty = item.current_valuation_rate = 0.0
+				self.calculate_difference_amount(item, {"qty": 0.0, "rate": 0.0})
+				return True
+
 			inventory_dimensions_dict = {}
 			if not item.batch_no and not item.serial_no:
 				for dimension in get_inventory_dimensions():
@@ -597,7 +790,7 @@ class StockReconciliation(StockController):
 							dimension.get("fieldname")
 						)
 
-			item_dict = get_stock_balance_for(
+			item_dict = _get_stock_balance_for(
 				item.item_code,
 				item.warehouse,
 				self.posting_date,
@@ -609,8 +802,11 @@ class StockReconciliation(StockController):
 			)
 
 			if not item_dict.get("qty") and not item.qty and not item.valuation_rate and not item.current_qty:
-				if abs(self.get_stranded_stock_value(item)) > 0:
+				previous_sle = self.get_balance_before_reconciliation(item)
+				if abs(self.get_stranded_stock_value(item, previous_sle=previous_sle)) > 0:
 					return True
+				if not previous_sle and is_standard_cost_item(item.item_code, self.company):
+					return False
 
 			rate_precision = item.precision("valuation_rate")
 			rate = flt(item_dict.get("rate"), rate_precision)
@@ -737,13 +933,18 @@ class StockReconciliation(StockController):
 				)[1]
 				if not row.valuation_rate:
 					# try if there is a buying price list in default currency
-					buying_rate = frappe.db.get_value(
+					buying_price = frappe.db.get_value(
 						"Item Price",
 						{"item_code": row.item_code, "buying": 1, "currency": default_currency},
-						"price_list_rate",
+						["price_list_rate", "uom"],
+						as_dict=True,
 					)
-					if buying_rate:
-						row.valuation_rate = buying_rate
+					if buying_price and buying_price.price_list_rate:
+						# the price is per its own UOM, the valuation rate per stock UOM
+						conversion_factor = get_conversion_factor(row.item_code, buying_price.uom)
+						row.valuation_rate = (
+							buying_price.price_list_rate / conversion_factor["conversion_factor"]
+						)
 
 					else:
 						# get valuation rate from Item
@@ -850,6 +1051,10 @@ class StockReconciliation(StockController):
 			qty_change[(item.item_code, item.warehouse)] += flt(item.qty) - flt(item.current_qty)
 
 		return [key for key, change in qty_change.items() if abs(change) > 1e-9]
+
+	def get_stock_movements(self) -> list[tuple]:
+		"""(item, warehouse, stock qty) each row adds, negative when it lowers the stock."""
+		return [(row.item_code, row.warehouse, flt(row.qty) - flt(row.current_qty)) for row in self.items]
 
 	def update_stock_ledger(self, allow_negative_stock=False):
 		"""find difference between current and expected entries
@@ -1179,8 +1384,16 @@ class StockReconciliation(StockController):
 
 	def get_existing_ledger_entries(self, dimensions):
 		sle = frappe.qb.DocType("Stock Ledger Entry")
+		opening_entry = frappe.qb.DocType("Stock Reconciliation")
+		has_dimension = Criterion.any(IfNull(sle[field], "") != "" for field in dimensions)
 		return (
 			frappe.qb.from_(sle)
+			.left_join(opening_entry)
+			.on(
+				(opening_entry.name == sle.voucher_no)
+				& (sle.voucher_type == "Stock Reconciliation")
+				& (opening_entry.purpose == "Opening Stock")
+			)
 			.select(sle.item_code, sle.warehouse, *[sle[field] for field in dimensions])
 			.distinct()
 			.where(
@@ -1189,6 +1402,7 @@ class StockReconciliation(StockController):
 				& (sle.is_cancelled == 0)
 				& (sle.voucher_no != self.name)
 				& (sle.posting_datetime <= combine_datetime(self.posting_date, self.posting_time))
+				& (opening_entry.name.isnull() | has_dimension)
 			)
 			.run(as_dict=True)
 		)
@@ -1217,8 +1431,8 @@ class StockReconciliation(StockController):
 				flt(d.current_qty) * flt(d.current_valuation_rate), d.precision("current_amount")
 			)
 
-			d.quantity_difference = flt(d.qty) - flt(d.current_qty)
-			d.amount_difference = flt(d.amount) - flt(d.current_amount)
+			d.quantity_difference = flt(flt(d.qty) - flt(d.current_qty), d.precision("qty"))
+			d.amount_difference = flt(flt(d.amount) - flt(d.current_amount), d.precision("amount_difference"))
 
 	def recalculate_difference_amount_from_ledger(self, voucher_detail_no: str | None = None):
 		"""Sync the displayed current qty/rate and difference amount with the (reposted) ledger.
@@ -1268,7 +1482,7 @@ class StockReconciliation(StockController):
 				"current_qty": current_qty,
 				"current_valuation_rate": current_valuation_rate,
 				"current_amount": current_amount,
-				"quantity_difference": flt(row.qty) - current_qty,
+				"quantity_difference": flt(flt(row.qty) - current_qty, row.precision("qty")),
 				"amount_difference": amount_difference,
 			},
 			update_modified=False,
@@ -1331,6 +1545,10 @@ class StockReconciliation(StockController):
 				"Serial and Batch Bundle", row.current_serial_and_batch_bundle, "total_qty"
 			)
 			return abs(flt(total_qty, row.precision("current_qty")))
+
+		if row.serial_and_batch_bundle and not row.reconcile_all_serial_batch:
+			# none of the selected serial and batch nos were in stock
+			return 0.0
 
 		previous_sle = self.get_previous_ledger_entry(row)
 		if previous_sle is None:
@@ -1404,6 +1622,25 @@ class StockReconciliation(StockController):
 			self._cancel()
 
 
+def get_stocked_warehouses(item_code, company):
+	bin_table = frappe.qb.DocType("Bin")
+	warehouse = frappe.qb.DocType("Warehouse")
+	return (
+		frappe.qb.from_(bin_table)
+		.inner_join(warehouse)
+		.on(bin_table.warehouse == warehouse.name)
+		.select(bin_table.warehouse)
+		.where(
+			(bin_table.item_code == item_code) & (warehouse.company == company) & (bin_table.actual_qty != 0)
+		)
+		.run(pluck=True)
+	)
+
+
+def is_standard_cost_item(item_code, company):
+	return get_valuation_method(item_code, company) == "Standard Cost"
+
+
 @frappe.whitelist()
 def get_items(
 	warehouse: str,
@@ -1457,6 +1694,9 @@ def get_items(
 			if ignore_empty_stock and not stock_bal[0]:
 				continue
 
+			if not qty and d.has_batch_no:
+				valuation_rate = 0
+
 			args = get_item_data(d, qty, valuation_rate, serial_no)
 
 			res.append(args)
@@ -1468,15 +1708,35 @@ def get_item_and_warehouses(item_code, warehouse):
 	from frappe.utils.nestedset import get_descendants_of
 
 	items = []
-	stock_uom = frappe.get_cached_value("Item", item_code, "stock_uom")
+	stock_uom, has_serial_no, has_batch_no = frappe.get_cached_value(
+		"Item", item_code, ["stock_uom", "has_serial_no", "has_batch_no"]
+	)
 	if frappe.get_cached_value("Warehouse", warehouse, "is_group"):
 		childrens = get_descendants_of("Warehouse", warehouse, ignore_permissions=True, order_by="lft")
 		for ch_warehouse in childrens:
 			items.append(
-				frappe._dict({"item_code": item_code, "warehouse": ch_warehouse, "stock_uom": stock_uom})
+				frappe._dict(
+					{
+						"item_code": item_code,
+						"warehouse": ch_warehouse,
+						"stock_uom": stock_uom,
+						"has_serial_no": has_serial_no,
+						"has_batch_no": has_batch_no,
+					}
+				)
 			)
 	else:
-		items = [frappe._dict({"item_code": item_code, "warehouse": warehouse, "stock_uom": stock_uom})]
+		items = [
+			frappe._dict(
+				{
+					"item_code": item_code,
+					"warehouse": warehouse,
+					"stock_uom": stock_uom,
+					"has_serial_no": has_serial_no,
+					"has_batch_no": has_batch_no,
+				}
+			)
+		]
 
 	return items
 
@@ -1622,6 +1882,30 @@ def get_stock_balance_for(
 ):
 	frappe.has_permission("Stock Reconciliation", "write", throw=True)
 
+	return _get_stock_balance_for(
+		item_code,
+		warehouse,
+		posting_date,
+		posting_time,
+		batch_no=batch_no,
+		with_valuation_rate=with_valuation_rate,
+		inventory_dimensions_dict=inventory_dimensions_dict,
+		row=row,
+		company=company,
+	)
+
+
+def _get_stock_balance_for(
+	item_code,
+	warehouse,
+	posting_date,
+	posting_time,
+	batch_no=None,
+	with_valuation_rate=True,
+	inventory_dimensions_dict=None,
+	row=None,
+	company=None,
+):
 	item_dict = frappe.get_cached_value("Item", item_code, ["has_serial_no", "has_batch_no"], as_dict=1)
 
 	if isinstance(row, str):
@@ -1710,6 +1994,18 @@ def get_stock_balance_for(
 				)
 			)
 
+	# For a Standard Cost item with no on-hand stock to derive a rate from (an opening entry, or an
+	# empty warehouse), default the rate to the standard rate effective on the posting date so the form
+	# shows it. When stock already exists, the balance rate is already the standard rate, so it is left
+	# alone - overriding it with the (possibly just-changed) standard rate would hide a real value change
+	# from remove_items_with_no_change.
+	if not rate and company and is_standard_cost_item(item_code, company):
+		from erpnext.stock.doctype.item_standard_cost.item_standard_cost import get_item_standard_rate
+
+		standard_rate = get_item_standard_rate(item_code, company, posting_date)
+		if standard_rate is not None:
+			rate = standard_rate
+
 	return {
 		"qty": qty,
 		"rate": rate if cint(with_valuation_rate) else 0,
@@ -1718,10 +2014,26 @@ def get_stock_balance_for(
 	}
 
 
+def _reconciliation_allowed_docs(doctype):
+	return get_allowed_docs_for_doctype(
+		get_user_permissions(frappe.session.user).get(doctype, []), "Stock Reconciliation"
+	)
+
+
+def _require_reconciliation_permission(doctype, name):
+	allowed_docs = _reconciliation_allowed_docs(doctype)
+	if allowed_docs and name not in allowed_docs:
+		_refuse()
+
+
 @frappe.whitelist()
 def get_difference_account(purpose: str, company: str):
+	frappe.has_permission("Stock Reconciliation", "read", throw=True)
+	frappe.has_permission("Company", "select", doc=company, throw=True)
+	_require_reconciliation_permission("Company", company)
+
 	if purpose in ("Stock Reconciliation", ADJUSTMENT_ENTRY):
-		account = get_company_default(company, "stock_adjustment_account")
+		account = _get_company_default(company, "stock_adjustment_account")
 	else:
 		account = frappe.db.get_value(
 			"Account", {"is_group": 0, "company": company, "account_type": "Temporary"}, "name"

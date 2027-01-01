@@ -21,6 +21,7 @@ from frappe.utils import (
 	create_batch,
 	cstr,
 	flt,
+	fmt_money,
 	formatdate,
 	get_datetime,
 	get_number_format_info,
@@ -576,6 +577,7 @@ def reconcile_against_document(
 				entry.account,
 				entry.party_type,
 				entry.party,
+				update_payment_schedule=True,
 			)
 		frappe.flags.ignore_party_validation = False
 
@@ -677,14 +679,20 @@ def update_reference_in_journal_entry(d, journal_entry, do_not_save=False):
 		d["unadjusted_amount"] = d["unadjusted_amount"] * -1
 
 	insert_position = -1
+	company_currency_field = "debit" if d["dr_or_cr"] == "debit_in_account_currency" else "credit"
+	precision = jv_detail.precision(company_currency_field)
+	original_amount_in_company_currency = flt(jv_detail.get(company_currency_field))
+	allocated_amount_in_company_currency = original_amount_in_company_currency
 	if flt(d["unadjusted_amount"]) - flt(d["allocated_amount"]) != 0:
-		# adjust the unreconciled balance
+		# adjust the unreconciled balance; it absorbs rounding so the split keeps the original base total
+		allocated_amount_in_company_currency = flt(
+			d["allocated_amount"] * flt(jv_detail.exchange_rate), precision
+		)
 		amount_in_account_currency = flt(d["unadjusted_amount"]) - flt(d["allocated_amount"])
-		amount_in_company_currency = amount_in_account_currency * flt(jv_detail.exchange_rate)
 		jv_detail.set(d["dr_or_cr"], amount_in_account_currency)
 		jv_detail.set(
-			"debit" if d["dr_or_cr"] == "debit_in_account_currency" else "credit",
-			amount_in_company_currency,
+			company_currency_field,
+			flt(original_amount_in_company_currency - allocated_amount_in_company_currency, precision),
 		)
 	else:
 		journal_entry.remove(jv_detail)
@@ -700,10 +708,7 @@ def update_reference_in_journal_entry(d, journal_entry, do_not_save=False):
 	]
 
 	new_row.set(d["dr_or_cr"], d["allocated_amount"])
-	new_row.set(
-		"debit" if d["dr_or_cr"] == "debit_in_account_currency" else "credit",
-		d["allocated_amount"] * flt(jv_detail.exchange_rate),
-	)
+	new_row.set(company_currency_field, allocated_amount_in_company_currency)
 
 	new_row.set(
 		"credit_in_account_currency"
@@ -752,6 +757,7 @@ def update_reference_in_payment_entry(
 	}
 
 	advance_payment_doctypes = get_advance_payment_doctypes()
+	next_idx = max((row.idx for row in payment_entry.references), default=0) + 1
 
 	# Update Reconciliation effect date in reference
 	if payment_entry.book_advance_payments_in_separate_party_account:
@@ -762,24 +768,24 @@ def update_reference_in_payment_entry(
 
 	if d.voucher_detail_no:
 		existing_row = payment_entry.get("references", {"name": d["voucher_detail_no"]})[0]
+		existing_row.allocated_amount = get_remaining_reference_amount(
+			existing_row, d.allocated_amount, payment_entry.party_account_currency
+		)
 
-		if d.allocated_amount <= existing_row.allocated_amount:
-			existing_row.allocated_amount -= d.allocated_amount
+		new_row = payment_entry.append("references", {"idx": next_idx})
+		new_row.docstatus = 1
+		for field in list(reference_details):
+			new_row.set(field, reference_details[field])
 
-			new_row = payment_entry.append("references")
-			new_row.docstatus = 1
-			for field in list(reference_details):
-				new_row.set(field, reference_details[field])
+		if existing_row.reference_doctype in advance_payment_doctypes:
+			new_row.advance_voucher_type = existing_row.reference_doctype
+			new_row.advance_voucher_no = existing_row.reference_name
+			new_row.payment_request = existing_row.payment_request
 
-			if existing_row.reference_doctype in advance_payment_doctypes:
-				new_row.advance_voucher_type = existing_row.reference_doctype
-				new_row.advance_voucher_no = existing_row.reference_name
-				new_row.payment_request = existing_row.payment_request
-
-			row = new_row
+		row = new_row
 
 	else:
-		new_row = payment_entry.append("references")
+		new_row = payment_entry.append("references", {"idx": next_idx})
 		new_row.docstatus = 1
 		new_row.update(reference_details)
 		row = new_row
@@ -805,7 +811,14 @@ def update_reference_in_payment_entry(
 	payment_entry.set_amounts()
 
 	payment_entry.make_exchange_gain_loss_journal(
-		frappe._dict({"difference_posting_date": d.difference_posting_date}), dimensions_dict
+		frappe._dict(
+			{
+				"difference_posting_date": d.difference_posting_date,
+				"difference_account": d.difference_account,
+				"reference_idx": row.idx,
+			}
+		),
+		dimensions_dict,
 	)
 
 	# Ledgers will be reposted by Reconciliation tool
@@ -814,6 +827,23 @@ def update_reference_in_payment_entry(
 		payment_entry.save(ignore_permissions=True)
 
 	return row
+
+
+def get_remaining_reference_amount(reference_row, allocated_amount, currency):
+	remaining_amount = flt(
+		reference_row.allocated_amount - flt(allocated_amount), reference_row.precision("allocated_amount")
+	)
+	if remaining_amount < 0:
+		frappe.throw(
+			_("Row #{0}: Cannot allocate {1} against {2} {3}, only {4} is remaining").format(
+				reference_row.idx,
+				fmt_money(allocated_amount, currency=currency),
+				_(reference_row.reference_doctype),
+				reference_row.reference_name,
+				fmt_money(reference_row.allocated_amount, currency=currency),
+			)
+		)
+	return remaining_amount
 
 
 def get_reconciliation_effect_date(against_voucher_type, against_voucher, company, posting_date):
@@ -1101,13 +1131,86 @@ def remove_ref_doc_link_from_pe(
 	if not reference_rows:
 		return
 
+	# An invoice can consume an advance that was collected against an order. When
+	# the invoice is unlinked, put that allocation back on the order reference:
+	# the submitted Payment Entry still holds the money for its Payment Request.
+	transferred_rows = set()
+	for row in reference_rows:
+		if not (
+			row.payment_request
+			and row.advance_voucher_type
+			and row.advance_voucher_no
+			and row.allocated_amount
+		):
+			continue
+
+		advance_row = (
+			qb.from_(per)
+			.select(per.name, per.allocated_amount, per.payment_request)
+			.where(per.parent == row.parent)
+			.where(per.parenttype == "Payment Entry")
+			.where(per.reference_doctype == row.advance_voucher_type)
+			.where(per.reference_name == row.advance_voucher_no)
+			.where(per.docstatus == 1)
+		).run(as_dict=True)
+		advance_row = next((r for r in advance_row if r.payment_request == row.payment_request), None)
+		if advance_row:
+			(
+				qb.update(per)
+				.set(per.allocated_amount, per.allocated_amount + row.allocated_amount)
+				.where(per.name == advance_row.name)
+			).run()
+		else:
+			order_totals = frappe.db.get_value(
+				row.advance_voucher_type,
+				row.advance_voucher_no,
+				["company", "grand_total", "rounded_total", "base_grand_total", "base_rounded_total"],
+				as_dict=True,
+			)
+			payment_currencies = frappe.db.get_value(
+				"Payment Entry",
+				row.parent,
+				["payment_type", "paid_from_account_currency", "paid_to_account_currency"],
+				as_dict=True,
+			)
+			party_account_currency = (
+				payment_currencies.paid_from_account_currency
+				if payment_currencies.payment_type == "Receive"
+				else payment_currencies.paid_to_account_currency
+			)
+			company_currency = erpnext.get_company_currency(order_totals.company)
+			if party_account_currency == company_currency:
+				total_amount = order_totals.base_rounded_total or order_totals.base_grand_total
+			else:
+				total_amount = order_totals.rounded_total or order_totals.grand_total
+			advance_reference = frappe.get_doc(
+				{
+					"doctype": "Payment Entry Reference",
+					"parent": row.parent,
+					"parenttype": "Payment Entry",
+					"parentfield": "references",
+					"idx": row.idx,
+					"docstatus": 1,
+					"reference_doctype": row.advance_voucher_type,
+					"reference_name": row.advance_voucher_no,
+					"total_amount": total_amount,
+					"outstanding_amount": row.allocated_amount,
+					"allocated_amount": row.allocated_amount,
+					"payment_request": row.payment_request,
+					"account": row.account,
+					"exchange_rate": row.exchange_rate,
+				}
+			)
+			advance_reference.db_insert()
+		transferred_rows.add(row.name)
+
 	linked_pe = set()
-	row_names = set()
+	reference_amounts = {}
 	advance_vouchers = set()
 
 	for row in reference_rows:
 		linked_pe.add(row.parent)
-		row_names.add(row.name)
+		reference_amounts[row.name] = row.allocated_amount
 		if row.advance_voucher_type and row.advance_voucher_no:
 			advance_vouchers.add((row.advance_voucher_type, row.advance_voucher_no))
 
@@ -1115,9 +1218,9 @@ def remove_ref_doc_link_from_pe(
 		update_payment_requests_as_per_pe_references,
 	)
 
-	# An allocated advance goes back to the payment entry as unallocated, so its payment request stays paid
+	# Update payment request amount
 	update_payment_requests_as_per_pe_references(
-		[row for row in reference_rows if not row.advance_voucher_no], cancel=True
+		[row for row in reference_rows if row.name not in transferred_rows], cancel=True
 	)
 
 	# Update allocated amounts and modified fields in one go
@@ -1126,7 +1229,7 @@ def remove_ref_doc_link_from_pe(
 		.set(per.allocated_amount, 0)
 		.set(per.modified, now())
 		.set(per.modified_by, frappe.session.user)
-		.where(per.name.isin(row_names))
+		.where(per.name.isin(list(reference_amounts)))
 		.where(per.parenttype == "Payment Entry")
 		.run()
 	)
@@ -1137,8 +1240,11 @@ def remove_ref_doc_link_from_pe(
 			pe_doc.set_amounts()
 
 			# Call cancel on only removed reference
-			references = [x for x in pe_doc.references if x.name in row_names]
-			[pe_doc.make_advance_gl_entries(x, cancel=1) for x in references]
+			for reference in pe_doc.references:
+				if reference.name in reference_amounts:
+					reference.allocated_amount = reference_amounts[reference.name]
+					pe_doc.make_advance_gl_entries(reference, cancel=1)
+					reference.allocated_amount = 0
 
 			pe_doc.clear_unallocated_reference_document_rows()
 			pe_doc.validate_payment_type_with_outstanding()
@@ -1178,7 +1284,12 @@ def repost_advance_payment_ledger(doc):
 
 
 @frappe.whitelist()
-def get_company_default(company, fieldname, ignore_validation=False):
+def get_company_default(company: str, fieldname: str, ignore_validation: bool = False):
+	frappe.has_permission("Company", "read", doc=company, throw=True)
+	return _get_company_default(company, fieldname, ignore_validation)
+
+
+def _get_company_default(company: str, fieldname: str, ignore_validation: bool = False):
 	value = frappe.get_cached_value("Company", company, fieldname)
 
 	if not ignore_validation and not value:
@@ -1253,11 +1364,13 @@ def get_held_invoices(party_type, party):
 	held_invoices = None
 
 	if party_type == "Supplier":
-		held_invoices = frappe.db.sql(
-			"select name from `tabPurchase Invoice` where on_hold = 1 and release_date IS NOT NULL and release_date > CURDATE()",
-			as_dict=1,
+		held_invoices = frappe.get_all(
+			"Purchase Invoice",
+			filters={"on_hold": 1, "supplier": party},
+			or_filters=[["release_date", ">", nowdate()], ["release_date", "is", "not set"]],
+			pluck="name",
 		)
-		held_invoices = set(d["name"] for d in held_invoices)
+		held_invoices = set(held_invoices)
 
 	return held_invoices
 
@@ -1699,7 +1812,7 @@ def repost_gle_for_stock_vouchers(
 	if not warehouse_account:
 		warehouse_account = get_warehouse_account_map(company)
 
-	stock_vouchers = sort_stock_vouchers_by_posting_date(stock_vouchers, company=company)
+	stock_vouchers = get_stock_vouchers_to_repost_gl(stock_vouchers, company, repost_doc)
 	if repost_doc and repost_doc.gl_reposting_index:
 		# Restore progress
 		stock_vouchers = stock_vouchers[cint(repost_doc.gl_reposting_index) :]
@@ -1712,6 +1825,9 @@ def repost_gle_for_stock_vouchers(
 		for voucher_type, voucher_no in stock_vouchers_chunk:
 			existing_gle = gle.get((voucher_type, voucher_no), [])
 			voucher_obj = frappe.get_lazy_doc(voucher_type, voucher_no)
+			if voucher_obj.docstatus != 1:
+				continue
+
 			# Some transactions post credit as negative debit, this is handled while posting GLE
 			# but while comparing we need to make sure it's flipped so comparisons are accurate
 			inventory_account_map = voucher_obj.get_inventory_account_map()
@@ -1725,15 +1841,28 @@ def repost_gle_for_stock_vouchers(
 			else:
 				_delete_accounting_ledger_entries(voucher_type, voucher_no)
 
-		if not frappe.in_test:
-			# nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- background job saves progress or failure status
-			frappe.db.commit()
-
 		if repost_doc:
 			repost_doc.db_set(
 				"gl_reposting_index",
 				cint(repost_doc.gl_reposting_index) + len(stock_vouchers_chunk),
 			)
+
+		if not frappe.in_test:
+			# nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- background job saves progress or failure status
+			frappe.db.commit()
+
+
+def get_stock_vouchers_to_repost_gl(stock_vouchers, company=None, repost_doc=None):
+	from erpnext.stock.stock_ledger import get_saved_gl_reposting_vouchers, save_gl_reposting_vouchers
+
+	if saved_vouchers := get_saved_gl_reposting_vouchers(repost_doc):
+		return saved_vouchers
+
+	stock_vouchers = sort_stock_vouchers_by_posting_date(stock_vouchers, company=company)
+	if repost_doc and len(stock_vouchers) > GL_REPOSTING_CHUNK:
+		save_gl_reposting_vouchers(repost_doc, stock_vouchers)
+
+	return stock_vouchers
 
 
 def _delete_pl_entries(voucher_type, voucher_no):
@@ -1787,7 +1916,9 @@ def sort_stock_vouchers_by_posting_date(
 	return sorted_vouchers
 
 
-def get_future_stock_vouchers(posting_date, posting_time, for_warehouses=None, for_items=None, company=None):
+def get_future_stock_vouchers(
+	posting_date, posting_time, for_warehouses=None, for_items=None, company=None, to_datetime=None
+):
 	posting_datetime = get_combine_datetime(posting_date, posting_time)
 
 	SLE = DocType("Stock Ledger Entry")
@@ -1811,6 +1942,9 @@ def get_future_stock_vouchers(posting_date, posting_time, for_warehouses=None, f
 
 	if company:
 		query = query.where(SLE.company == company)
+
+	if to_datetime:
+		query = query.where(SLE.posting_datetime <= to_datetime)
 
 	future_stock_vouchers = query.run(as_dict=True)
 
@@ -2154,7 +2288,13 @@ def get_advance_ledger_entry(
 
 
 def create_payment_ledger_entry(
-	gl_entries, cancel=0, adv_adj=0, update_outstanding="Yes", from_repost=0, partial_cancel=False
+	gl_entries,
+	cancel=0,
+	adv_adj=0,
+	update_outstanding="Yes",
+	from_repost=0,
+	partial_cancel=False,
+	posting_date=None,
 ):
 	if gl_entries:
 		ple_map = get_payment_ledger_entries(gl_entries, cancel=cancel)
@@ -2167,7 +2307,7 @@ def create_payment_ledger_entry(
 					delink_original_entry(ple, partial_cancel=partial_cancel)
 				else:
 					ple.delinked = 0
-					ple.posting_date = frappe.form_dict.get("posting_date") or getdate()
+					ple.posting_date = posting_date or getdate()
 
 			ple.flags.ignore_permissions = 1
 			ple.flags.adv_adj = adv_adj
@@ -2176,7 +2316,9 @@ def create_payment_ledger_entry(
 			ple.submit()
 
 
-def update_voucher_outstanding(voucher_type, voucher_no, account, party_type, party):
+def update_voucher_outstanding(
+	voucher_type, voucher_no, account, party_type, party, update_payment_schedule=False
+):
 	from erpnext.accounts.doctype.dunning.dunning import update_linked_dunnings
 
 	if not voucher_type or not voucher_no:
@@ -2222,9 +2364,61 @@ def update_voucher_outstanding(voucher_type, voucher_no, account, party_type, pa
 		outstanding_amount,
 	)
 
+	if update_payment_schedule:
+		sync_payment_schedule_outstanding(voucher_type, voucher_no, ref_doc)
+
 	update_linked_dunnings(ref_doc, previous_outstanding_amount)
 	ref_doc.set_status(update=True)
 	ref_doc.notify_update()
+
+
+def sync_payment_schedule_outstanding(voucher_type, voucher_no, ref_doc=None):
+	"""Make the Payment Schedule total outstanding match the invoice outstanding.
+
+	Reconciliation, unreconciliation and cancellation change the invoice outstanding through the
+	Payment Ledger only. Syncing to the absolute outstanding (not a delta) is idempotent and does not
+	depend on what else already touched the outstanding. Earliest due terms are cleared first, and
+	terms are restored latest first. ponytail: no per-term choice, add if users need to pick the term.
+	"""
+	ref_doc = ref_doc or frappe.get_doc(voucher_type, voucher_no)
+	if ref_doc.docstatus != 1 or ref_doc.get("is_return") or not ref_doc.get("payment_schedule"):
+		return
+
+	rate = flt(ref_doc.conversion_rate) or 1
+	outstanding = flt(ref_doc.outstanding_amount)
+	if ref_doc.party_account_currency != ref_doc.currency:
+		# outstanding is in company currency, the schedule is in transaction currency
+		outstanding /= rate
+
+	precision = ref_doc.precision("outstanding_amount")
+	amount = flt(sum(flt(term.outstanding) for term in ref_doc.payment_schedule) - outstanding, precision)
+	terms = sorted(ref_doc.payment_schedule, key=lambda t: (getdate(t.due_date), t.idx), reverse=amount < 0)
+	# A reversal takes back paid amounts first. A cash discount stays with its payment, unless the
+	# outstanding still needs more, which means the discounted payment itself was reversed.
+	for field in ("paid_amount", "discounted_amount") if amount < 0 else ("paid_amount",):
+		for term in terms:
+			if not amount:
+				break
+
+			if amount > 0:
+				change = min(amount, flt(term.outstanding))
+			else:
+				change = max(amount, -flt(term.get(field)))
+
+			if not change:
+				continue
+
+			base_change = flt(change * rate, term.precision("base_outstanding"))
+			values = {
+				"outstanding": flt(term.outstanding) - change,
+				field: flt(term.get(field)) + change,
+				"base_outstanding": flt(term.base_outstanding) - base_change,
+			}
+			if field == "paid_amount":
+				values["base_paid_amount"] = flt(term.base_paid_amount) + base_change
+
+			term.db_set(values, update_modified=False)
+			amount = flt(amount - change, precision)
 
 
 def delink_original_entry(pl_entry, partial_cancel=False):

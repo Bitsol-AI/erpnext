@@ -2,13 +2,12 @@
 # For license information, please see license.txt
 import datetime
 import json
-from collections import OrderedDict
 
 import frappe
 from frappe import _, bold
 from frappe.model.document import Document
 from frappe.model.mapper import get_mapped_doc
-from frappe.query_builder import Criterion
+from frappe.query_builder import Case
 from frappe.query_builder.functions import IfNull, Max, Min, Sum
 from frappe.utils import (
 	add_days,
@@ -19,6 +18,7 @@ from frappe.utils import (
 	get_link_to_form,
 	get_time,
 	getdate,
+	now_datetime,
 	time_diff,
 	time_diff_in_hours,
 )
@@ -42,6 +42,9 @@ from erpnext.manufacturing.doctype.workstation_type.workstation_type import get_
 from erpnext.subcontracting.doctype.subcontracting_bom.subcontracting_bom import (
 	get_subcontracting_boms_for_finished_goods,
 )
+
+CLOSED_WORK_ORDER_STATUSES = ("Closed", "Stopped")
+RUNNING_TIME_LOG_END = datetime.datetime(9999, 12, 31)
 
 
 class OverlapError(frappe.ValidationError):
@@ -155,6 +158,8 @@ class JobCard(Document):
 		)
 		self.set_onload("work_order_closed", self.is_work_order_closed())
 		self.set_onload("has_stock_entry", self.has_stock_entry())
+		if not self.track_semi_finished_goods:
+			self.set_onload("overproduction_percentage", self.overproduction_percentage)
 		if self.docstatus == 0:
 			self.set_onload("max_completable_qty", self.get_max_completable_qty())
 
@@ -172,10 +177,14 @@ class JobCard(Document):
 		self.validate_time_logs()
 		self.set_status()
 		self.set_operation_id()
+		self.set_operation_row_id()
 		self.reset_required_items()
 		self.set_hour_rate()
-		self.validate_sequence_id()
+		# A draft without time logs or loss can be edited. Start, progress and submit follow the sequence.
+		if self.docstatus == 1 or self.time_logs or flt(self.process_loss_qty):
+			self.validate_sequence_id()
 		self.set_sub_operations()
+		self.link_secondary_items_to_bom()
 		self.update_sub_operation_status()
 		if self.sub_operations:
 			self.set_total_completed_qty_from_sub_operations()
@@ -200,7 +209,11 @@ class JobCard(Document):
 			)
 
 	def set_hour_rate(self):
-		if self.is_corrective_job_card or not (self.workstation and self.operation_id):
+		if self.is_corrective_job_card:
+			self.set_corrective_hour_rate()
+			return
+
+		if not (self.workstation and self.operation_id):
 			return
 
 		operation = frappe.db.get_value(
@@ -209,6 +222,17 @@ class JobCard(Document):
 		if operation and operation.workstation == self.workstation and flt(operation.hour_rate):
 			self.hour_rate = operation.hour_rate
 		else:
+			self.hour_rate = flt(frappe.get_cached_value("Workstation", self.workstation, "hour_rate"))
+
+	def set_corrective_hour_rate(self):
+		"""Keep a manual rate until the workstation changes, starting from the amended or source card's."""
+		previous = self.get_doc_before_save()
+		previous_workstation = (
+			previous.workstation
+			if previous
+			else frappe.db.get_value("Job Card", self.amended_from or self.for_job_card, "workstation")
+		)
+		if self.workstation and self.workstation != previous_workstation:
 			self.hour_rate = flt(frappe.get_cached_value("Workstation", self.workstation, "hour_rate"))
 
 	def validate_semi_finished_goods(self):
@@ -293,6 +317,11 @@ class JobCard(Document):
 		made_qty = flt(self.total_completed_qty) + flt(self.process_loss_qty)
 		return flt(made_qty, precision) < flt(self.for_quantity, precision)
 
+	@property
+	def produced_item(self):
+		"""The semi-finished good this operation makes, else the Work Order's production item."""
+		return self.finished_good or self.production_item
+
 	def set_manufactured_qty(self):
 		table_name = "Stock Entry"
 		child_name = "Stock Entry Detail"
@@ -326,8 +355,6 @@ class JobCard(Document):
 
 		wo_qty = self.get_work_order_qty_details().operation_qty
 
-		completed_qty = flt(frappe.db.get_value("Work Order Operation", self.operation_id, "completed_qty"))
-
 		over_production_percentage = flt(
 			frappe.db.get_single_value("Manufacturing Settings", "overproduction_percentage_for_work_order")
 		)
@@ -349,7 +376,8 @@ class JobCard(Document):
 
 		job_card_qty = flt(job_card_qty[0][0]) if job_card_qty else 0
 
-		if job_card_qty and ((job_card_qty - completed_qty) > wo_qty):
+		precision = self.precision("for_quantity")
+		if flt(job_card_qty, precision) > flt(wo_qty, precision):
 			form_link = get_link_to_form("Manufacturing Settings", "Manufacturing Settings")
 			frappe.throw(
 				_(
@@ -357,6 +385,27 @@ class JobCard(Document):
 				).format(bold(self.operation), form_link),
 				title=_("Extra Job Card Quantity"),
 			)
+
+	@property
+	def overproduction_percentage(self):
+		return flt(
+			frappe.db.get_single_value("Manufacturing Settings", "overproduction_percentage_for_work_order")
+		)
+
+	def get_qty_with_overproduction(self, qty):
+		return flt(qty) + flt(qty) * self.overproduction_percentage / 100
+
+	def is_within_overproduction(self, accounted_qty, for_quantity, pending_qty, process_loss_qty):
+		if self.track_semi_finished_goods or flt(pending_qty) or flt(process_loss_qty):
+			return False
+
+		precision = self.precision("total_completed_qty")
+		accounted_qty = flt(accounted_qty, precision)
+		return (
+			flt(for_quantity, precision)
+			< accounted_qty
+			<= flt(self.get_qty_with_overproduction(for_quantity), precision)
+		)
 
 	def set_sub_operations(self):
 		if not self.sub_operations and self.operation:
@@ -416,19 +465,59 @@ class JobCard(Document):
 			values = frappe._dict(values)
 			secondary_item = {
 				"item_code": values.item_code,
-				"stock_qty": values.qty,
+				# net of the BOM's rounded loss qty, as manufacture and disassembly from the BOM count it
+				"stock_qty": flt(
+					values.qty - flt(values.process_loss_qty),
+					frappe.get_precision("Job Card Secondary Item", "stock_qty"),
+				),
 				"item_name": values.item_name,
 				"stock_uom": values.stock_uom,
 				"secondary_item_type": values.secondary_item_type,
 				"bom_secondary_item": values.name,
 			}
 
-			secondary_item["stock_qty"] -= flt(
-				secondary_item["stock_qty"] * (flt(values.process_loss_per) / 100),
-				self.precision("for_quantity"),
-			)
-
 			self.append("secondary_items", secondary_item)
+
+	def link_secondary_items_to_bom(self):
+		"""Link a secondary item added or changed by hand to the BOM row of its item and type, so it keeps that row's valuation."""
+		bom_no = self.semi_fg_bom or self.bom_no
+		if not bom_no:
+			return
+
+		unlinked_rows = self.get_secondary_items_without_bom_row()
+		if not unlinked_rows:
+			return
+
+		bom_rows = {
+			(row.item_code, row.secondary_item_type): row.name
+			for row in frappe.get_all(
+				"BOM Secondary Item",
+				filters={"parent": bom_no, "parenttype": "BOM"},
+				fields=["name", "item_code", "secondary_item_type"],
+			)
+		}
+		for row in unlinked_rows:
+			row.bom_secondary_item = bom_rows.get((row.item_code, row.secondary_item_type))
+
+	def get_secondary_items_without_bom_row(self):
+		"""Rows with no BOM row, or whose item or type no longer matches the BOM row they link."""
+		links = [row.bom_secondary_item for row in self.secondary_items if row.bom_secondary_item]
+		if not links:
+			return self.secondary_items
+
+		linked_rows = {
+			row.name: (row.item_code, row.secondary_item_type)
+			for row in frappe.get_all(
+				"BOM Secondary Item",
+				filters={"name": ("in", links)},
+				fields=["name", "item_code", "secondary_item_type"],
+			)
+		}
+		return [
+			row
+			for row in self.secondary_items
+			if linked_rows.get(row.bom_secondary_item) != (row.item_code, row.secondary_item_type)
+		]
 
 	def validate_time_logs(self, save=False):
 		self.total_time_in_mins = 0.0
@@ -462,12 +551,14 @@ class JobCard(Document):
 
 	def validate_overlap_in_time_log(self, d):
 		self.validate_employee_time_overlap(d)
+		if not d.from_time:
+			return
 
 		open_job_cards = []
 		if d.get("employee"):
 			open_job_cards = self.get_open_job_cards(d.get("employee"), workstation=self.workstation)
 
-		data = self.get_overlap_for(d, open_job_cards=open_job_cards)
+		data = self.get_overlap_for(d, open_job_cards=open_job_cards, include_running=True)
 		if data:
 			frappe.throw(
 				_("Row {0}: From Time and To Time of {1} is overlapping with {2}").format(
@@ -540,8 +631,8 @@ class JobCard(Document):
 		if sub_op_total_qty:
 			self.total_completed_qty = min(sub_op_total_qty)
 
-	def get_overlap_for(self, args, open_job_cards=None):
-		time_logs = self.get_overlapping_time_logs(args, open_job_cards)
+	def get_overlap_for(self, args, open_job_cards=None, include_running=False):
+		time_logs = self.get_overlapping_time_logs(args, open_job_cards, include_running)
 		if not time_logs:
 			return {}
 
@@ -550,22 +641,23 @@ class JobCard(Document):
 		if not self.has_overlap(self.get_production_capacity(), time_logs):
 			return {}
 
-		if not self.workstation and self.workstation_type and time_logs:
-			if workstation_time := self.get_workstation_based_on_available_slot(time_logs):
-				self.workstation = workstation_time.get("workstation")
-				return workstation_time
+		if not self.workstation and self.workstation_type:
+			if workstation := self.get_free_workstation(time_logs):
+				self.workstation = workstation
+				return {}
 
 		return time_logs[0]
 
-	def get_overlapping_time_logs(self, args, open_job_cards=None):
+	def get_overlapping_time_logs(self, args, open_job_cards=None, include_running=False):
 		time_logs = []
-		time_logs.extend(self.get_time_logs(args, "Job Card Time Log"))
+		time_logs.extend(self.get_time_logs(args, "Job Card Time Log", include_running=include_running))
 		time_logs.extend(self.get_time_logs(args, "Job Card Scheduled Time", open_job_cards=open_job_cards))
 		return time_logs
 
-	def get_production_capacity(self):
-		if self.workstation:
-			return frappe.get_cached_value("Workstation", self.workstation, "production_capacity") or 1
+	def get_production_capacity(self, workstation=None):
+		workstation = workstation or self.workstation
+		if workstation:
+			return frappe.get_cached_value("Workstation", workstation, "production_capacity") or 1
 		return 1
 
 	def has_overlap(self, production_capacity, time_logs):
@@ -598,7 +690,7 @@ class JobCard(Document):
 				alloted_capacity[key] = time_logs[i]["to_time"]
 		return alloted_capacity
 
-	def get_time_logs(self, args, doctype, open_job_cards=None):
+	def get_time_logs(self, args, doctype, open_job_cards=None, include_running=False):
 		if args.get("remaining_time_in_mins") and get_datetime(args.from_time) >= get_datetime(args.to_time):
 			args.to_time = add_to_date(args.from_time, minutes=args.get("remaining_time_in_mins"))
 
@@ -608,23 +700,27 @@ class JobCard(Document):
 		jc = frappe.qb.DocType("Job Card")
 		jctl = frappe.qb.DocType(doctype)
 
-		query = self.get_base_overlap_query(jc, jctl, args)
+		query = self.get_base_overlap_query(jc, jctl, args, include_running)
 		query = self.apply_workstation_filters(query, jc)
 		query = self.apply_employee_filters(query, jc, jctl, args, doctype, open_job_cards)
 		query = self.apply_docstatus_filters(query, jc, doctype)
 
-		return query.run(as_dict=True)
+		time_logs = query.run(as_dict=True)
+		for log in time_logs:
+			# only a running time log comes back without a To Time
+			log.to_time = log.to_time or RUNNING_TIME_LOG_END
+		return time_logs
 
-	def get_base_overlap_query(self, jc, jctl, args):
-		time_conditions = [
-			((jctl.from_time < args.from_time) & (jctl.to_time > args.from_time)),
-			((jctl.from_time < args.to_time) & (jctl.to_time > args.to_time)),
-			((jctl.from_time >= args.from_time) & (jctl.to_time <= args.to_time)),
-		]
+	def get_base_overlap_query(self, jc, jctl, args, include_running=False):
+		to_time = args.to_time or (RUNNING_TIME_LOG_END if include_running else args.from_time)
+		ends_after_start = jctl.to_time > args.from_time
+		if include_running:
+			ends_after_start |= jctl.to_time.isnull() & (jc.docstatus == 0)
 
 		return (
 			frappe.qb.from_(jctl)
-			.from_(jc)
+			.inner_join(jc)
+			.on(jctl.parent == jc.name)
 			.select(
 				jc.name.as_("name"),
 				jctl.name.as_("row_name"),
@@ -634,8 +730,8 @@ class JobCard(Document):
 				jc.workstation_type,
 			)
 			.where(
-				(jctl.parent == jc.name)
-				& (Criterion.any(time_conditions))
+				(jctl.from_time < to_time)
+				& ends_after_start
 				& (jctl.name != f"{args.name or 'No Name'}")
 				& (jc.name != f"{args.parent or 'No Name'}")
 				& (jc.docstatus < 2)
@@ -644,11 +740,13 @@ class JobCard(Document):
 		)
 
 	def apply_workstation_filters(self, query, jc):
-		if self.workstation_type:
-			query = query.where(jc.workstation_type == self.workstation_type)
-
 		if self.workstation:
-			query = query.where(jc.workstation == self.workstation)
+			return query.where(jc.workstation == self.workstation)
+
+		if self.workstation_type:
+			if workstations := get_workstations(self.workstation_type):
+				return query.where(jc.workstation.isin(workstations))
+			return query.where(jc.workstation_type == self.workstation_type)
 
 		return query
 
@@ -689,35 +787,14 @@ class JobCard(Document):
 		jobs = query.run(as_dict=True)
 		return [job.get("name") for job in jobs] if jobs else []
 
-	def get_workstation_based_on_available_slot(self, existing_time_logs) -> dict:
-		workstations = get_workstations(self.workstation_type)
-		if workstations:
-			busy_workstations = self.time_slot_wise_busy_workstations(existing_time_logs)
-			for time_slot in busy_workstations:
-				available_workstations = sorted(list(set(workstations) - set(busy_workstations[time_slot])))
-				if available_workstations:
-					return frappe._dict(
-						{
-							"workstation": available_workstations[0],
-							"planned_start_time": get_datetime(time_slot[0]),
-							"to_time": get_datetime(time_slot[1]),
-						}
-					)
-
-		return frappe._dict({})
-
-	@staticmethod
-	def time_slot_wise_busy_workstations(existing_time_logs) -> dict:
-		time_slot = OrderedDict()
-		for row in existing_time_logs:
-			from_time = get_datetime(row.from_time).strftime("%Y-%m-%d %H:%M")
-			to_time = get_datetime(row.to_time).strftime("%Y-%m-%d %H:%M")
-			time_slot.setdefault((from_time, to_time), []).append(row.workstation)
-
-		return time_slot
+	def get_free_workstation(self, overlapping_time_logs):
+		for workstation in get_workstations(self.workstation_type):
+			time_logs = [row for row in overlapping_time_logs if row.workstation == workstation]
+			if not time_logs or not self.has_overlap(self.get_production_capacity(workstation), time_logs):
+				return workstation
 
 	def schedule_time_logs(self, row):
-		row.remaining_time_in_mins = row.time_in_mins
+		row.remaining_time_in_mins = flt(self.time_required)
 		while row.remaining_time_in_mins > 0:
 			slot_end = self.place_row_start(row)
 			if not slot_end:
@@ -787,23 +864,15 @@ class JobCard(Document):
 			return
 
 		if data:
-			if data.get("planned_start_time"):
-				args.planned_start_time = get_datetime(data.planned_start_time)
-			else:
-				args.planned_start_time = get_datetime(data.to_time + get_mins_between_operations())
-
+			args.planned_start_time = get_datetime(data.to_time + get_mins_between_operations())
 			args.from_time = args.planned_start_time
 			args.to_time = add_to_date(args.planned_start_time, minutes=row.remaining_time_in_mins)
 
 			self.validate_overlap_for_workstation(args, row)
 
 	def schedule_without_working_hours(self, row):
-		if get_datetime(row.planned_end_time) <= get_datetime(row.planned_start_time):
-			row.planned_end_time = add_to_date(row.planned_start_time, minutes=row.time_in_mins)
-			row.remaining_time_in_mins = 0.0
-		else:
-			row.remaining_time_in_mins -= time_diff_in_minutes(row.planned_end_time, row.planned_start_time)
-
+		row.planned_end_time = add_to_date(row.planned_start_time, minutes=row.remaining_time_in_mins)
+		row.remaining_time_in_mins = 0.0
 		self.update_time_logs(row)
 
 	def adjust_start_date_for_holiday(self, workstation_doc, row):
@@ -819,15 +888,17 @@ class JobCard(Document):
 		return start_date
 
 	def consume_working_hour_slot(self, row, workstation_end_time):
-		time_in_mins = time_diff_in_minutes(workstation_end_time, row.planned_start_time)
+		planned_end_time = get_datetime(
+			add_to_date(row.planned_start_time, minutes=row.remaining_time_in_mins)
+		)
 
-		# If remaining time fits in workstation time logs else split hours as per workstation time
-		if time_in_mins > row.remaining_time_in_mins:
-			row.planned_end_time = add_to_date(row.planned_start_time, minutes=row.remaining_time_in_mins)
+		# compare datetimes, not float minutes, so float noise cannot spill into the next slot
+		if planned_end_time <= workstation_end_time:
+			row.planned_end_time = planned_end_time
 			row.remaining_time_in_mins = 0
 		else:
-			row.planned_end_time = add_to_date(row.planned_start_time, minutes=time_in_mins)
-			row.remaining_time_in_mins -= time_in_mins
+			row.planned_end_time = workstation_end_time
+			row.remaining_time_in_mins -= time_diff_in_minutes(workstation_end_time, row.planned_start_time)
 
 		self.update_time_logs(row)
 
@@ -843,11 +914,9 @@ class JobCard(Document):
 		if last_row and args.get("complete_time"):
 			for row in self.time_logs:
 				if not row.to_time:
-					to_time = get_datetime(args.get("complete_time"))
-					row.db_set(
+					row.update(
 						{
-							"to_time": to_time,
-							"time_in_mins": time_diff_in_minutes(to_time, row.from_time),
+							"to_time": get_datetime(args.get("complete_time")),
 							"operation": args.get("sub_operation"),
 							"completed_qty": (args.get("completed_qty") if last_row.idx == row.idx else 0.0),
 						}
@@ -864,16 +933,9 @@ class JobCard(Document):
 			if employees:
 				for name in employees:
 					new_args.employee = name.get("employee")
-					self.add_start_time_log(new_args)
+					self.append("time_logs", new_args)
 			else:
-				self.add_start_time_log(new_args)
-
-	def add_start_time_log(self, args):
-		if args.from_time and args.to_time:
-			args.time_in_mins = time_diff_in_minutes(args.to_time, args.from_time)
-
-		row = self.append("time_logs", args)
-		row.db_update()
+				self.append("time_logs", new_args)
 
 	def update_sub_operation_status(self):
 		if not self.sub_operations:
@@ -940,14 +1002,16 @@ class JobCard(Document):
 		)
 
 	def reset_required_items(self):
-		"""Rebuild the items for a changed For Quantity until material moves against them."""
-		if self.is_new() or not self.items or not self.has_value_changed("for_quantity"):
+		"""Fill the items of a new card sent without them, as the form does, and rescale the items'
+		Required Qty to a changed For Quantity."""
+		if self.is_new():
+			if not self.items:
+				self.set_required_items()
 			return
 
-		if any(flt(row.transferred_qty) or flt(row.consumed_qty) for row in self.items):
+		if not self.items or not self.has_value_changed("for_quantity"):
 			return
 
-		self.items = []
 		self.set_required_items()
 
 	@frappe.whitelist()
@@ -967,26 +1031,13 @@ class JobCard(Document):
 		operation = next((row for row in doc.operations if row.name == self.operation_id), {})
 		operation_qty = get_operation_qty(doc, operation)
 		other_job_cards_qty = self.get_other_job_cards_qty()
+		unmatched_rows = list(self.items)
 		for d in doc.required_items:
-			if not doc.track_semi_finished_goods and not d.operation and not d.operation_row_id:
-				frappe.throw(
-					_("Row {0} : Operation is required against the raw material item {1}").format(
-						d.idx, d.item_code
-					)
-				)
+			self.set_required_item(doc, d, operation_qty, other_job_cards_qty, unmatched_rows)
 
-			if self.is_corrective_job_card or self.is_own_material(d):
-				self.append(
-					"items",
-					{
-						"item_code": d.item_code,
-						"source_warehouse": self.source_warehouse or d.source_warehouse,
-						"uom": frappe.db.get_value("Item", d.item_code, "stock_uom"),
-						"item_name": d.item_name,
-						"description": d.description,
-						"required_qty": self.get_required_qty(d, operation_qty, other_job_cards_qty),
-					},
-				)
+		for row in unmatched_rows:
+			if not (flt(row.transferred_qty) or flt(row.consumed_qty)):
+				self.remove(row)
 
 	def get_other_job_cards_qty(self) -> frappe._dict:
 		"""For Quantity and Required Qty per item of the other job cards of this operation."""
@@ -1009,6 +1060,39 @@ class JobCard(Document):
 			.groupby(job_card_item.item_code)
 		)
 		return frappe._dict(for_quantity=flt(for_quantity.run()[0][0]), required_qty=dict(required_qty.run()))
+
+	def set_required_item(self, doc, d, operation_qty, other_job_cards_qty, unmatched_rows):
+		if not doc.track_semi_finished_goods and not d.operation and not d.operation_row_id:
+			frappe.throw(
+				_("Row {0} : Operation is required against the raw material item {1}").format(
+					d.idx, d.item_code
+				)
+			)
+
+		if not (self.is_corrective_job_card or self.is_own_material(d)):
+			return
+
+		required_qty = self.get_required_qty(d, operation_qty, other_job_cards_qty)
+		if row := next((row for row in unmatched_rows if row.item_code == d.item_code), None):
+			unmatched_rows.remove(row)
+			row.required_qty = max(required_qty, flt(row.transferred_qty))
+			return
+
+		# Rows added in validate miss the link fetches, so set the fetched fields here.
+		item = frappe.get_cached_value("Item", d.item_code, ["stock_uom", "item_group"], as_dict=True)
+		self.append(
+			"items",
+			{
+				"item_code": d.item_code,
+				"source_warehouse": self.source_warehouse or d.source_warehouse,
+				"uom": item.stock_uom,
+				"stock_uom": item.stock_uom,
+				"item_group": item.item_group,
+				"item_name": d.item_name,
+				"description": d.description,
+				"required_qty": required_qty,
+			},
+		)
 
 	def get_required_qty(self, d, operation_qty, other_job_cards_qty) -> float:
 		"""This job card's share of the work order item: the rounded qty up to the operation's
@@ -1051,12 +1135,12 @@ class JobCard(Document):
 				frappe.throw(
 					_(
 						"Quality Inspection is required for the item {0} before completing the job card {1}"
-					).format(get_link_to_form("Item", self.finished_good), bold(self.name))
+					).format(get_link_to_form("Item", self.produced_item), bold(self.name))
 				)
 
 			from erpnext.stock.doctype.quality_inspection.quality_inspection import validate_qi_reference
 
-			validate_qi_reference(self, self, item_code=self.production_item)
+			validate_qi_reference(self, self, item_code=self.produced_item)
 
 			qa_status, docstatus = frappe.get_value(
 				"Quality Inspection", self.quality_inspection, ["status", "docstatus"]
@@ -1066,7 +1150,7 @@ class JobCard(Document):
 					frappe.throw(
 						_("Quality Inspection {0} is not submitted for the item: {1}").format(
 							get_link_to_form("Quality Inspection", self.quality_inspection),
-							get_link_to_form("Item", self.finished_good),
+							get_link_to_form("Item", self.produced_item),
 						),
 						title=_("Inspection Submission"),
 						exc=QualityInspectionNotSubmittedError,
@@ -1075,7 +1159,7 @@ class JobCard(Document):
 					frappe.msgprint(
 						_("Quality Inspection {0} is not submitted for the item: {1}").format(
 							get_link_to_form("Quality Inspection", self.quality_inspection),
-							get_link_to_form("Item", self.finished_good),
+							get_link_to_form("Item", self.produced_item),
 						),
 						alert=True,
 						indicator="orange",
@@ -1085,7 +1169,7 @@ class JobCard(Document):
 					frappe.throw(
 						_("Quality Inspection {0} is rejected for the item: {1}").format(
 							get_link_to_form("Quality Inspection", self.quality_inspection),
-							get_link_to_form("Item", self.finished_good),
+							get_link_to_form("Item", self.produced_item),
 						),
 						title=_("Inspection Rejected"),
 						exc=QualityInspectionRejectedError,
@@ -1094,7 +1178,7 @@ class JobCard(Document):
 					frappe.msgprint(
 						_("Quality Inspection {0} is rejected for the item: {1}").format(
 							get_link_to_form("Quality Inspection", self.quality_inspection),
-							get_link_to_form("Item", self.finished_good),
+							get_link_to_form("Item", self.produced_item),
 						),
 						alert=True,
 						indicator="orange",
@@ -1156,17 +1240,37 @@ class JobCard(Document):
 			+ flt(self.pending_qty, precision)
 		)
 
-		if self.for_quantity and flt(accounted_qty, precision) != flt(self.for_quantity, precision):
-			frappe.throw(
-				_(
-					"Total Completed Qty ({0}), Process Loss Qty ({1}) and Pending Qty ({2}) must add up to the Qty to Manufacture ({3})."
-				).format(
-					bold(self.get_qty_with_uom(self.total_completed_qty)),
-					bold(self.get_qty_with_uom(self.process_loss_qty)),
-					bold(self.get_qty_with_uom(self.pending_qty)),
-					bold(self.get_qty_with_uom(self.for_quantity)),
-				)
-			)
+		if not self.for_quantity or flt(accounted_qty, precision) == flt(self.for_quantity, precision):
+			return
+
+		if self.is_within_overproduction(
+			accounted_qty, self.for_quantity, self.pending_qty, self.process_loss_qty
+		):
+			return
+
+		message = _(
+			"Total Completed Qty ({0}), Process Loss Qty ({1}) and Pending Qty ({2}) must add up to the Qty to Manufacture ({3})."
+		).format(
+			bold(self.get_qty_with_uom(self.total_completed_qty)),
+			bold(self.get_qty_with_uom(self.process_loss_qty)),
+			bold(self.get_qty_with_uom(self.pending_qty)),
+			bold(self.get_qty_with_uom(self.for_quantity)),
+		)
+		frappe.throw(message + self.get_overproduction_hint(self.for_quantity))
+
+	def get_overproduction_hint(self, for_quantity, processed_qty=0.0):
+		if self.track_semi_finished_goods or not self.overproduction_percentage:
+			return ""
+
+		allowed_qty = self.get_qty_with_overproduction(flt(processed_qty) + flt(for_quantity)) - flt(
+			processed_qty
+		)
+		return " " + _(
+			"With no Pending Qty and no Process Loss Qty, the Completed Qty can be up to {0} as per the Overproduction Percentage For Work Order ({1}) in Manufacturing Settings."
+		).format(
+			bold(self.get_qty_with_uom(allowed_qty)),
+			frappe.format(self.overproduction_percentage, {"fieldtype": "Percent"}),
+		)
 
 	def set_expected_and_actual_time(self):
 		if not self.time_logs:
@@ -1242,13 +1346,16 @@ class JobCard(Document):
 			process_loss_qty = flt(data[0].process_loss_qty)
 			pending_qty = flt(data[0].pending_qty)
 
+		if self.track_semi_finished_goods:
+			for_quantity = get_semi_fg_completed_qty(self.get_submitted_operation_job_cards())
+
 		wo = frappe.get_doc("Work Order", self.work_order)
 
 		if self.is_corrective_job_card:
 			self.update_corrective_in_work_order(wo)
 
 		elif self.operation_id:
-			self.validate_produced_quantity(for_quantity, process_loss_qty, pending_qty, wo)
+			self.validate_produced_quantity(for_quantity, process_loss_qty, wo)
 			self.update_work_order_data(for_quantity, process_loss_qty, pending_qty, time_in_mins, wo)
 
 	def update_semi_finished_good_details(self):
@@ -1259,18 +1366,8 @@ class JobCard(Document):
 		if work_order.production_plan:
 			ProductionPlanWorkOrderQuantities(work_order.production_plan).lock_plan_row(work_order)
 
-		job_cards = frappe.get_all(
-			"Job Card",
-			filters={
-				"work_order": self.work_order,
-				"operation_id": self.operation_id,
-				"docstatus": 1,
-				"is_corrective_job_card": 0,
-			},
-			fields=["manufactured_qty", "total_completed_qty"],
-		)
-
-		completed_qty = sum(max(flt(row.manufactured_qty), flt(row.total_completed_qty)) for row in job_cards)
+		job_cards = self.get_submitted_operation_job_cards()
+		completed_qty = get_semi_fg_completed_qty(job_cards)
 
 		frappe.db.set_value("Work Order Operation", self.operation_id, "completed_qty", completed_qty)
 		if self.finished_good and work_order.production_item == self.finished_good:
@@ -1283,24 +1380,29 @@ class JobCard(Document):
 			work_order.db_set("status", work_order.get_status())
 
 	def update_corrective_in_work_order(self, wo):
-		wo.corrective_operation_cost = 0.0
-		for row in frappe.get_all(
-			"Job Card",
-			fields=["total_time_in_mins", "hour_rate"],
-			filters={"is_corrective_job_card": 1, "docstatus": 1, "work_order": self.work_order},
-		):
-			wo.corrective_operation_cost += flt(row.total_time_in_mins / 60) * flt(row.hour_rate)
+		corrective_operation_cost = sum(
+			flt(row.total_time_in_mins) / 60 * flt(row.hour_rate)
+			for row in frappe.get_all(
+				"Job Card",
+				fields=["total_time_in_mins", "hour_rate"],
+				filters={"is_corrective_job_card": 1, "docstatus": 1, "work_order": self.work_order},
+			)
+		)
+		wo.corrective_operation_cost = flt(
+			corrective_operation_cost, wo.precision("corrective_operation_cost")
+		)
 
 		wo.calculate_operating_cost()
 		wo.flags.ignore_validate_update_after_submit = True
 		wo.save()
 
-	def validate_produced_quantity(self, for_quantity, process_loss_qty, pending_qty, wo):
+	def validate_produced_quantity(self, for_quantity, process_loss_qty, wo):
 		if self.docstatus < 2:
 			return
 
 		operation = next((row for row in wo.operations if row.name == self.operation_id), {})
-		operation_total = (for_quantity + process_loss_qty + pending_qty) * flt(wo.qty)
+		# pending qty is handed to another card, so it is not done by the remaining cards
+		operation_total = (for_quantity + process_loss_qty) * flt(wo.qty)
 		operation_total = flt(
 			operation_total / get_operation_qty(wo, operation), wo.precision("produced_qty")
 		)
@@ -1352,6 +1454,18 @@ class JobCard(Document):
 
 		wo.status = wo.get_status()
 		wo.save()
+
+	def get_submitted_operation_job_cards(self):
+		return frappe.get_all(
+			"Job Card",
+			filters={
+				"work_order": self.work_order,
+				"operation_id": self.operation_id,
+				"docstatus": 1,
+				"is_corrective_job_card": 0,
+			},
+			fields=["manufactured_qty", "total_completed_qty"],
+		)
 
 	def get_current_operation_data(self):
 		return frappe.get_all(
@@ -1415,7 +1529,10 @@ class JobCard(Document):
 					frappe.qb.from_(sed)
 					.join(se)
 					.on(sed.parent == se.name)
-					.select(sed.job_card_item, Sum(sed.transfer_qty))
+					.select(
+						sed.job_card_item,
+						Sum(Case().when(se.is_return == 1, -sed.transfer_qty).else_(sed.transfer_qty)),
+					)
 					.where(
 						(sed.job_card_item.isin(job_card_items))
 						& (se.docstatus == 1)
@@ -1454,6 +1571,8 @@ class JobCard(Document):
 				continue
 
 			transferred_qty = flt(job_card_items_transferred_qty.get(row.job_card_item, 0.0))
+			if flt(transferred_qty, 6) < 0:
+				self.throw_components_already_returned()
 
 			if not allow_excess:
 				_validate_over_transfer(row, transferred_qty)
@@ -1462,6 +1581,14 @@ class JobCard(Document):
 
 		self.set_status(update_status=True)
 
+	def throw_components_already_returned(self):
+		frappe.throw(
+			_(
+				"Job Card {0} has more components returned than transferred. Cancel its return entries first."
+			).format(get_link_to_form("Job Card", self.name)),
+			title=_("Components Returned"),
+		)
+
 	def set_transferred_qty(self, update_status=False):
 		from frappe.query_builder.functions import Sum
 
@@ -1469,7 +1596,13 @@ class JobCard(Document):
 
 		query = (
 			frappe.qb.from_(stock_entry)
-			.select(Sum(stock_entry.fg_completed_qty))
+			.select(
+				Sum(
+					Case()
+					.when(stock_entry.is_return == 1, -stock_entry.fg_completed_qty)
+					.else_(stock_entry.fg_completed_qty)
+				)
+			)
 			.where(
 				(stock_entry.job_card == self.name)
 				& (stock_entry.docstatus == 1)
@@ -1484,6 +1617,9 @@ class JobCard(Document):
 		if query and query[0][0]:
 			qty = flt(query[0][0])
 
+		if flt(qty, 6) < 0:
+			self.throw_components_already_returned()
+
 		self.db_set("transferred_qty", qty)
 		self.set_status(update_status)
 
@@ -1493,12 +1629,23 @@ class JobCard(Document):
 			self.set_transferred_qty_in_work_order()
 
 	def has_short_transferred_material(self):
+		"""A material moved below both the card's share and its rows' editable Required Qty."""
+		precision = self.precision("transferred_qty", "items")
+		short_rows = {}
+		for row in self.items:
+			is_short = flt(row.transferred_qty, precision) < flt(row.required_qty, precision)
+			short_rows[row.item_code] = short_rows.get(row.item_code) or is_short
+
+		return any(short_rows.get(item_code, True) for item_code in self.get_items_short_of_share())
+
+	def get_items_short_of_share(self):
+		"""Materials of the card's operation moved below the card's share of the Work Order."""
 		if not (self.work_order and flt(self.for_quantity)):
-			return False
+			return set()
 
 		wo_qty = self.get_work_order_qty_details().operation_qty
 		if not wo_qty:
-			return False
+			return set()
 
 		wo_items = frappe.get_all(
 			"Work Order Item",
@@ -1515,13 +1662,14 @@ class JobCard(Document):
 		)
 		other_job_cards_qty = self.get_other_job_cards_qty()
 		precision = self.precision("transferred_qty", "items")
+		short_items = set()
 		for row in wo_items:
 			if not self.is_own_material(row):
 				continue
 			expected = self.get_required_qty(row, wo_qty, other_job_cards_qty)
 			if flt(transferred.get(row.item_code), precision) < flt(expected, precision):
-				return True
-		return False
+				short_items.add(row.item_code)
+		return short_items
 
 	def is_own_material(self, row):
 		if row.operation_row_id and self.operation_row_id:
@@ -1667,9 +1815,8 @@ class JobCard(Document):
 			self.wip_warehouse = frappe.get_cached_value("Company", self.company, "default_wip_warehouse")
 
 	def set_stock_uom(self):
-		item_code = self.finished_good or self.production_item
-		if item_code:
-			self.stock_uom = frappe.get_cached_value("Item", item_code, "stock_uom")
+		if self.produced_item:
+			self.stock_uom = frappe.get_cached_value("Item", self.produced_item, "stock_uom")
 
 	def set_operation_id(self):
 		if not (self.work_order and self.operation):
@@ -1700,30 +1847,51 @@ class JobCard(Document):
 				).format(bold(self.operation), get_link_to_form("Work Order", self.work_order))
 			)
 
+	def set_operation_row_id(self):
+		"""Materials are matched by operation row, so keep it in step with the operation_id."""
+		if self.operation_id:
+			self.operation_row_id = frappe.db.get_value("Work Order Operation", self.operation_id, "idx")
+
 	@frappe.whitelist()
 	def pause_job(self, **kwargs):
 		frappe.has_permission("Job Card", "write", doc=self, throw=True)
 
 		self.validate_docstatus()
+		if self.is_paused:
+			frappe.throw(
+				_("Job Card {0} is already paused.").format(bold(self.name)), title=_("Already Paused")
+			)
 
 		if isinstance(kwargs, dict):
 			kwargs = frappe._dict(kwargs)
 
 		self.db_set("is_paused", 1)
-		self.add_time_logs(to_time=kwargs.end_time, completed_qty=0.0, employees=self.employee)
+		self.add_time_logs(
+			to_time=kwargs.end_time or now_datetime(), completed_qty=0.0, employees=self.employee
+		)
 
 	@frappe.whitelist()
 	def resume_job(self, **kwargs):
 		frappe.has_permission("Job Card", "write", doc=self, throw=True)
 
 		self.validate_docstatus()
+		if not self.is_paused:
+			frappe.throw(_("Job Card {0} is not paused.").format(bold(self.name)), title=_("Not Paused"))
+
+		if self.has_open_time_log:
+			frappe.throw(
+				_("Job Card {0} still has a running time log. Set its To Time, then resume.").format(
+					bold(self.name)
+				),
+				title=_("Running Time Log"),
+			)
 
 		if isinstance(kwargs, dict):
 			kwargs = frappe._dict(kwargs)
 
 		self.db_set("is_paused", 0)
 		self.add_time_logs(
-			from_time=kwargs.start_time,
+			from_time=kwargs.start_time or now_datetime(),
 			employees=self.employee,
 			completed_qty=0.0,
 		)
@@ -1805,8 +1973,13 @@ class JobCard(Document):
 		if self.is_corrective_job_card or not (self.work_order and self.sequence_id and self.operation_id):
 			return
 
-		data = self.get_current_operation_data()
-		operation_qty = flt(data[0].completed_qty) if data else 0.0
+		if self.track_semi_finished_goods:
+			operation_qty = get_semi_fg_completed_qty(self.get_submitted_operation_job_cards())
+		else:
+			data = self.get_current_operation_data()
+			operation_qty = flt(data[0].completed_qty) if data else 0.0
+
+		operation_qty = flt(operation_qty, self.precision("total_completed_qty"))
 		later_operations = frappe.get_all(
 			"Work Order Operation",
 			filters={"parent": self.work_order, "sequence_id": (">", self.sequence_id)},
@@ -1892,7 +2065,8 @@ class JobCard(Document):
 		return flt(submitted.completed_qty) + flt(submitted.process_loss_qty) + flt(self.total_completed_qty)
 
 	def validate_input_from_previous_operations(self):
-		"""Completed qty and process loss together can't exceed what the previous operation completed."""
+		"""Completed qty and process loss together can't exceed what the previous operation completed.
+		Once the previous operation is done, its loss is taken off this card's loss and For Quantity."""
 		if self.is_corrective_job_card or self.track_semi_finished_goods or not self.sequence_id:
 			return
 
@@ -1903,7 +2077,15 @@ class JobCard(Document):
 		previous = min(previous_operations, key=lambda row: flt(row.completed_qty))
 		precision = self.precision("total_completed_qty")
 		input_qty = flt(self.get_operation_input_qty() + flt(self.process_loss_qty), precision)
-		if input_qty <= flt(previous.completed_qty, precision):
+		excess_qty = flt(input_qty - flt(previous.completed_qty), precision)
+		if excess_qty <= 0:
+			return
+
+		if previous.status == "Completed" and excess_qty <= flt(self.process_loss_qty, precision):
+			self.process_loss_qty = flt(
+				self.process_loss_qty - excess_qty, self.precision("process_loss_qty")
+			)
+			self.for_quantity = flt(self.for_quantity - excess_qty, self.precision("for_quantity"))
 			return
 
 		frappe.throw(
@@ -1965,7 +2147,7 @@ class JobCard(Document):
 		if self.work_order:
 			status = frappe.get_value("Work Order", self.work_order, "status")
 
-			if status in ["Closed", "Stopped"]:
+			if status in CLOSED_WORK_ORDER_STATUSES:
 				return True
 
 		return False
@@ -2067,6 +2249,10 @@ class JobCard(Document):
 		frappe.has_permission("Job Card", "write", doc=self, throw=True)
 		self.validate_docstatus()
 		self.validate_transfer_qty()
+		if self.is_paused:
+			frappe.throw(
+				_("Job Card {0} is paused. Resume it instead.").format(bold(self.name)), title=_("Paused")
+			)
 
 		if isinstance(kwargs, dict):
 			kwargs = frappe._dict(kwargs)
@@ -2074,8 +2260,26 @@ class JobCard(Document):
 		if isinstance(kwargs.employees, str):
 			kwargs.employees = [{"employee": kwargs.employees}]
 
-		if kwargs.start_time:
-			self.add_time_logs(from_time=kwargs.start_time, employees=kwargs.employees)
+		self.validate_not_already_started(kwargs.employees)
+
+		self.add_time_logs(from_time=kwargs.start_time or now_datetime(), employees=kwargs.employees)
+
+	def validate_not_already_started(self, employees: list | None) -> None:
+		"""Block a second open log for the same employee; other employees may still join."""
+		started_employees = {log.employee for log in self.time_logs if log.from_time and not log.to_time}
+		requested_employees = {row.get("employee") for row in employees or []}
+		already_started = (
+			started_employees & requested_employees if requested_employees else started_employees
+		)
+
+		if already_started:
+			frappe.throw(
+				_("Job Card {0} is already started for {1}.").format(
+					bold(self.name),
+					", ".join(bold(employee or _("an operator")) for employee in already_started),
+				),
+				title=_("Already Started"),
+			)
 
 	@frappe.whitelist()
 	def complete_job_card(self, **kwargs):
@@ -2089,6 +2293,7 @@ class JobCard(Document):
 		if isinstance(kwargs, dict):
 			kwargs = frappe._dict(kwargs)
 
+		self.validate_sub_operation_has_open_time_log(kwargs)
 		self.set_for_quantity(kwargs)
 		self.validate_complete_job_card_qty(kwargs)
 
@@ -2156,7 +2361,8 @@ class JobCard(Document):
 		self.process_loss_qty = flt(self.process_loss_qty) + flt(kwargs.process_loss_qty)
 		self.pending_qty = self.get_pending_qty_after_cycle(kwargs)
 
-		if kwargs.end_time:
+		# an end time closes an open time log; with none open, the qty goes on the latest one
+		if kwargs.end_time and self.has_open_time_log:
 			self.add_time_logs(
 				to_time=kwargs.end_time,
 				completed_qty=kwargs.qty,
@@ -2168,7 +2374,7 @@ class JobCard(Document):
 			if self.docstatus == 1:
 				self.update_work_order()
 		else:
-			self.add_time_logs(completed_qty=kwargs.qty, employees=self.employee)
+			self.add_time_logs(completed_qty=self.get_completion_qty(kwargs), employees=self.employee)
 			self.save()
 
 		if kwargs.auto_submit:
@@ -2196,16 +2402,54 @@ class JobCard(Document):
 		if flt(accounted_qty, precision) == flt(kwargs.for_quantity, precision):
 			return
 
+		processed_qty = self.get_processed_qty(kwargs)
+		if self.is_within_overproduction(
+			processed_qty + accounted_qty,
+			processed_qty + flt(kwargs.for_quantity),
+			kwargs.pending_qty,
+			flt(self.process_loss_qty) + flt(kwargs.process_loss_qty),
+		):
+			return
+
+		message = _(
+			"Completed Quantity ({0}), Pending Quantity ({1}) and Process Loss Quantity ({2}) must add up to the Qty to Manufacture ({3})."
+		).format(
+			bold(self.get_qty_with_uom(kwargs.qty)),
+			bold(self.get_qty_with_uom(kwargs.pending_qty)),
+			bold(self.get_qty_with_uom(kwargs.process_loss_qty)),
+			bold(self.get_qty_with_uom(kwargs.for_quantity)),
+		)
+		frappe.throw(message + self.get_overproduction_hint(kwargs.for_quantity, processed_qty))
+
+	def get_processed_qty(self, kwargs):
+		if sub_operation := self.get_cycle_sub_operation(kwargs):
+			return self.get_sub_operation_processed_qty(sub_operation)
+
+		return flt(self.total_completed_qty) + flt(self.process_loss_qty)
+
+	def validate_sub_operation_has_open_time_log(self, kwargs):
+		"""With no open time log, the qty would go on the latest log, which may belong to another sub operation."""
+		if not (kwargs.end_time and self.sub_operations) or self.has_open_time_log:
+			return
+
 		frappe.throw(
 			_(
-				"Completed Quantity ({0}), Pending Quantity ({1}) and Process Loss Quantity ({2}) must add up to the Qty to Manufacture ({3})."
-			).format(
-				bold(self.get_qty_with_uom(kwargs.qty)),
-				bold(self.get_qty_with_uom(kwargs.pending_qty)),
-				bold(self.get_qty_with_uom(kwargs.process_loss_qty)),
-				bold(self.get_qty_with_uom(kwargs.for_quantity)),
-			)
+				"Job Card {0} has no running time log. Start the job, or add a time log with a From Time, then complete it."
+			).format(bold(self.name)),
+			title=_("No Running Time Log"),
 		)
+
+	def get_completion_qty(self, kwargs):
+		"""With an end time the cycle has no open time log of its own, so its qty adds to the latest one."""
+		if not (kwargs.end_time and self.time_logs):
+			return kwargs.qty
+
+		latest_log = self.time_logs[-1]
+		return flt(flt(latest_log.completed_qty) + flt(kwargs.qty), latest_log.precision("completed_qty"))
+
+	@property
+	def has_open_time_log(self):
+		return any(row.from_time and not row.to_time for row in self.time_logs)
 
 	def get_consumed_process_loss(self):
 		table = frappe.qb.DocType("Stock Entry")
@@ -2246,6 +2490,8 @@ class JobCard(Document):
 		ste.make_stock_entry()
 		ste.stock_entry.flags.ignore_mandatory = True
 		wo_doc = frappe.get_doc("Work Order", self.work_order)
+		# the stored cost may predate the current costing
+		wo_doc.calculate_operating_cost()
 		add_additional_cost(ste.stock_entry, wo_doc, self)
 
 		ste.stock_entry.pro_doc = frappe.get_doc("Work Order", self.work_order)
@@ -2287,7 +2533,12 @@ def make_subcontracting_po(source_name, target_doc=None):
 	def set_missing_values(source, target):
 		_item_details = get_subcontracting_boms_for_finished_goods(source.finished_good)
 
-		pending_qty = source.for_quantity - source.manufactured_qty
+		pending_qty = flt(
+			source.for_quantity - source.manufactured_qty - get_qty_to_receive(source.name),
+			frappe.get_precision("Purchase Order Item", "fg_item_qty"),
+		)
+		if pending_qty <= 0:
+			frappe.throw(_("Purchase Orders already cover the full qty of Job Card {0}").format(source.name))
 		service_item_qty = flt(_item_details.service_item_qty) or 1.0
 		fg_item_qty = flt(_item_details.finished_good_qty) or 1.0
 
@@ -2321,6 +2572,38 @@ def make_subcontracting_po(source_name, target_doc=None):
 	)
 
 	return doclist
+
+
+def get_qty_to_receive(job_card):
+	"""Finished good qty still to be received on the open purchase orders of the job card."""
+	po = frappe.qb.DocType("Purchase Order")
+	po_item = frappe.qb.DocType("Purchase Order Item")
+	rows = (
+		frappe.qb.from_(po_item)
+		.inner_join(po)
+		.on(po.name == po_item.parent)
+		.select(po_item.name, po_item.fg_item_qty)
+		.where((po_item.job_card == job_card) & (po.docstatus < 2) & (po.status != "Closed"))
+	).run(as_dict=True)
+	if not rows:
+		return 0
+
+	sco = frappe.qb.DocType("Subcontracting Order")
+	sco_item = frappe.qb.DocType("Subcontracting Order Item")
+	# a closed subcontracting order delivers no more than it has received
+	settled = dict(
+		frappe.qb.from_(sco_item)
+		.inner_join(sco)
+		.on(sco.name == sco_item.parent)
+		.select(
+			sco_item.purchase_order_item,
+			Sum(Case().when(sco.status == "Closed", sco_item.qty).else_(sco_item.received_qty)),
+		)
+		.where((sco_item.purchase_order_item.isin([d.name for d in rows])) & (sco.docstatus == 1))
+		.groupby(sco_item.purchase_order_item)
+		.run()
+	)
+	return sum(max(flt(d.fg_item_qty) - flt(settled.get(d.name)), 0) for d in rows)
 
 
 def merge_time_logs_per_job_card(time_logs):
@@ -2363,6 +2646,14 @@ def get_workstation_minutes(time_logs):
 	return minutes
 
 
+def get_semi_fg_completed_qty(job_cards):
+	"""A subcontracted job card records its output in manufactured qty, not total completed qty."""
+	return flt(
+		sum(max(flt(row.manufactured_qty), flt(row.total_completed_qty)) for row in job_cards),
+		frappe.get_precision("Work Order Operation", "completed_qty"),
+	)
+
+
 def validate_job_card_submitted_for_manufacture(job_card):
 	if job_card.docstatus != 1:
 		frappe.throw(
@@ -2390,7 +2681,8 @@ def make_time_log(kwargs: str | dict):
 	doc.validate_docstatus()
 	doc.validate_sequence_id()
 	doc.add_time_log(kwargs)
-	doc.set_status(update_status=True)
+	# save runs the time log validations: overlaps and From/To order
+	doc.save()
 
 
 @frappe.whitelist()
@@ -2617,6 +2909,30 @@ def get_job_details(start: str, end: str, filters: str | None = None):
 		events.append(job_card_data)
 
 	return events
+
+
+@frappe.whitelist()
+def make_stock_return_entry(job_card: str):
+	frappe.has_permission("Stock Entry", "create", throw=True)
+	job_card_doc = frappe.get_doc("Job Card", job_card, check_permission="read")
+
+	stock_entry = frappe.new_doc("Stock Entry")
+	stock_entry.from_bom = 1
+	stock_entry.is_return = 1
+	stock_entry.work_order = job_card_doc.work_order
+	stock_entry.job_card = job_card_doc.name
+	stock_entry.company = job_card_doc.company
+	stock_entry.purpose = "Material Transfer for Manufacture"
+	stock_entry.bom_no = job_card_doc.semi_fg_bom or job_card_doc.bom_no
+	stock_entry.fg_completed_qty = job_card_doc.transferred_qty
+	stock_entry.add_transfered_raw_materials_in_items()
+	stock_entry.set_stock_entry_type()
+
+	job_card_items = {row.item_code: row.name for row in job_card_doc.items}
+	for row in stock_entry.items:
+		row.job_card_item = job_card_items.get(row.original_item or row.item_code)
+
+	return stock_entry
 
 
 @frappe.whitelist()

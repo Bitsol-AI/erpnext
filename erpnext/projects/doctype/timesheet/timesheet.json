@@ -10,7 +10,6 @@
  "editable_grid": 1,
  "engine": "InnoDB",
  "field_order": [
-  "title",
   "naming_series",
   "company",
   "customer",
@@ -48,14 +47,14 @@
   "section_break_18",
   "note",
   "amended_from",
-  "employee_compliance_report"
+  "employee_compliance_report",
+  "title"
  ],
  "fields": [
   {
    "allow_on_submit": 1,
    "fieldname": "title",
    "fieldtype": "Data",
-   "hidden": 1,
    "label": "Title",
    "no_copy": 1,
    "print_hide": 1
@@ -305,7 +304,6 @@
    "read_only": 1
   },
   {
-   "default": "1",
    "fieldname": "exchange_rate",
    "fieldtype": "Float",
    "label": "Exchange Rate"
@@ -334,8 +332,9 @@
  "icon": "clock",
  "idx": 1,
  "is_submittable": 1,
+ "link_display_mode": "Search",
  "links": [],
- "modified": "2026-11-15 12:00:00.000000",
+ "modified": "2026-11-24 14:31:34.735535",
  "modified_by": "Administrator",
  "module": "Projects",
  "name": "Timesheet",

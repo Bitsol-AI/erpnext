@@ -4,8 +4,12 @@
 import frappe
 from frappe import _, bold, scrub
 from frappe.custom.doctype.property_setter.property_setter import delete_property_setter
+from frappe.model.base_document import BaseDocument
 from frappe.model.document import Document
 from frappe.utils.caching import request_cache
+
+# Invoices move stock only when Update Stock is checked
+STOCK_UPDATE_OPTIONAL_DOCTYPES = ("Sales Invoice Item", "Purchase Invoice Item")
 
 
 class DoNotChangeError(frappe.ValidationError):
@@ -58,6 +62,27 @@ class InventoryDimension(Document):
 
 	def validate(self):
 		self.validate_reference_document()
+		self.validate_fetch_from_parent()
+
+	def validate_fetch_from_parent(self):
+		if not self.fetch_from_parent:
+			return
+
+		if self.apply_to_all_doctypes:
+			allowed = {self.reference_document}
+		elif self.document_type and self.istable:
+			allowed = {
+				field.value for field in get_parent_fields(self.document_type, self.reference_document)
+			}
+		else:
+			allowed = set()
+
+		if self.fetch_from_parent not in allowed:
+			frappe.throw(
+				_("Fetch Value From {0} is not a {1} field of the parent document").format(
+					bold(self.fetch_from_parent), bold(self.reference_document)
+				)
+			)
 
 	def before_save(self):
 		self.do_not_update_document()
@@ -85,10 +110,12 @@ class InventoryDimension(Document):
 			if field.fieldname not in allow_to_edit_fields and old_doc.get(field.fieldname) != self.get(
 				field.fieldname
 			):
-				msg = f"""The user can not change value of the field {bold(field.label)} because
-					stock transactions exists against the dimension {bold(self.name)}."""
-
-				frappe.throw(_(msg), DoNotChangeError)
+				frappe.throw(
+					_(
+						"The user can not change value of the field {0} because stock transactions exists against the dimension {1}."
+					).format(bold(_(field.label)), bold(self.name)),
+					DoNotChangeError,
+				)
 
 	def on_trash(self):
 		if self.has_stock_ledger():
@@ -121,8 +148,7 @@ class InventoryDimension(Document):
 			):
 				delete_dimension_custom_field(field.name)
 
-		msg = f"Deleted custom fields related to the dimension {self.name}"
-		frappe.msgprint(_(msg))
+		frappe.msgprint(_("Deleted custom fields related to the dimension {0}").format(self.name))
 
 	def get_dimension_doctypes(self):
 		if not self.apply_to_all_doctypes:
@@ -140,12 +166,18 @@ class InventoryDimension(Document):
 
 	def validate_reference_document(self):
 		if frappe.get_cached_value("DocType", self.reference_document, "istable") == 1:
-			msg = f"The reference document {self.reference_document} can not be child table."
-			frappe.throw(_(msg), CanNotBeChildDoc)
+			frappe.throw(
+				_("The reference document {0} can not be child table.").format(self.reference_document),
+				CanNotBeChildDoc,
+			)
 
 		if self.reference_document in ["Batch", "Serial No", "Warehouse", "Item"]:
-			msg = f"The reference document {self.reference_document} can not be an Inventory Dimension."
-			frappe.throw(_(msg), CanNotBeDefaultDimension)
+			frappe.throw(
+				_("The reference document {0} can not be an Inventory Dimension.").format(
+					self.reference_document
+				),
+				CanNotBeDefaultDimension,
+			)
 
 	def set_source_and_target_fieldname(self) -> None:
 		if not self.source_fieldname:
@@ -182,10 +214,6 @@ class InventoryDimension(Document):
 		if label_start_with:
 			label = f"{label_start_with} {self.dimension_name}"
 
-		# Note: `reqd` is intentionally NOT set on the custom fields. Mandatory enforcement
-		# happens on the server side via StockController.validate_inventory_dimension_mandatory()
-		# so that it can be gated (e.g. skip service rows) and never blocks documents that are
-		# being cancelled.
 		dimension_fields = [
 			dict(
 				fieldname="inventory_dimension",
@@ -193,6 +221,7 @@ class InventoryDimension(Document):
 				insert_after=self.get_insert_after_fieldname(doctype),
 				label=_("Inventory Dimension"),
 				collapsible=1,
+				depends_on="eval:parent.update_stock" if doctype in STOCK_UPDATE_OPTIONAL_DOCTYPES else "",
 			),
 			dict(
 				fieldname=self.source_fieldname,
@@ -361,16 +390,27 @@ def get_evaluated_inventory_dimension(doc, sl_dict, parent_doc=None):
 			) and sl_dict.actual_qty > 0:
 				continue
 
-		evals = {"doc": doc}
-		if parent_doc:
-			evals["parent"] = parent_doc
-
-		if row.condition and not frappe.safe_eval(row.condition, evals):
+		if row.condition and not frappe.safe_eval(row.condition, get_condition_values(doc, parent_doc)):
 			continue
 
 		filter_dimensions.append(row)
 
 	return filter_dimensions
+
+
+def get_condition_values(doc, parent_doc=None):
+	values = {"doc": get_field_values(doc)}
+	if parent_doc:
+		values["parent"] = get_field_values(parent_doc)
+
+	return values
+
+
+def get_field_values(doc):
+	if isinstance(doc, BaseDocument):
+		return frappe._dict(doc.get_valid_dict(sanitize=False, ignore_virtual=True), doctype=doc.doctype)
+
+	return frappe._dict(doc)
 
 
 @request_cache
@@ -389,99 +429,54 @@ def get_document_wise_inventory_dimensions(doctype) -> dict:
 	)
 
 
+# rows of these doctypes need the source field only when this holds
+MANDATORY_SOURCE_CONDITIONS = {
+	"Stock Entry Detail": "doc.s_warehouse",
+	"Subcontracting Receipt Supplied Item": "doc.reference_name",
+	"Packed Item": "doc.parent_detail_docname and parent.doctype in ('Delivery Note', 'Sales Invoice', 'POS Invoice')",
+}
+
+# internal transfer field prefix and the condition under which it shows
+TRANSFER_DIMENSION_FIELDS = {
+	"Stock Entry Detail": ("to_", "doc.t_warehouse"),
+	"Delivery Note Item": ("to_", "parent.is_internal_customer == 1"),
+	"Sales Invoice Item": ("to_", "parent.is_internal_customer == 1"),
+	"Purchase Receipt Item": ("from_", "parent.is_internal_supplier == 1"),
+	"Purchase Invoice Item": ("from_", "parent.is_internal_supplier == 1"),
+}
+
+
 @request_cache
 def get_mandatory_inventory_dimensions(doctype) -> list:
-	"""Return the inventory dimensions applicable to `doctype` (a child doctype such as
-	`Stock Entry Detail`) that need server-side mandatory enforcement.
-
-	A dimension qualifies only if it is configured as mandatory (`reqd`) or has a server-side
-	mandatory condition (`mandatory_depends_on_backend`). Non-mandatory dimensions are never
-	enforced, including the rejected dimension field on purchase rows."""
+	"""Return the mandatory or conditionally mandatory dimensions of the child `doctype`."""
 	dimensions = frappe.get_all(
 		"Inventory Dimension",
-		fields=[
-			"name",
-			"dimension_name",
-			"source_fieldname",
-			"reqd",
-			"mandatory_depends_on_backend",
-		],
+		fields=["name", "source_fieldname", "reqd", "mandatory_depends_on_backend"],
 		or_filters={"document_type": doctype, "apply_to_all_doctypes": 1},
 	)
 
-	return [d for d in dimensions if d.reqd or d.mandatory_depends_on_backend]
+	return [d for d in dimensions if d.reqd or (d.mandatory_depends_on_backend or "").strip()]
 
 
 def get_mandatory_dimension_fields(doctype, dimension) -> list:
-	"""For a mandatory `dimension` return the list of (fieldname, condition) tuples that must be
-	filled on a row of `doctype`. `condition` is a python expression evaluated with `doc` (the row)
-	and `parent`; a `None` condition means the field is unconditionally mandatory.
+	"""Return (fieldname, condition) pairs a row of `doctype` must fill. A `None` condition means always."""
+	fieldname = dimension.source_fieldname
+	backend_condition = None if dimension.reqd else dimension.mandatory_depends_on_backend.strip()
+	condition = MANDATORY_SOURCE_CONDITIONS.get(doctype) if dimension.reqd else backend_condition
+	fields = [(fieldname, condition)]
 
-	Mirrors the mandatory logic that used to live on the custom fields in `get_dimension_fields`."""
-	fields = []
-	source_fieldname = dimension.source_fieldname
-	# `mandatory_depends_on_backend` is a raw python expression evaluated server-side
-	# (with `doc` and `parent`), so it can be used as a condition directly.
-	backend_condition = (dimension.mandatory_depends_on_backend or "").strip() or None
+	if doctype in ("Purchase Receipt Item", "Purchase Invoice Item"):
+		fields.append((f"rejected_{fieldname}", join_conditions(condition, "doc.rejected_qty > 0")))
 
-	# Primary source dimension field
-	if dimension.reqd and doctype == "Stock Entry Detail":
-		fields.append((source_fieldname, "doc.s_warehouse"))
-	elif dimension.reqd and doctype == "Subcontracting Receipt Supplied Item":
-		fields.append((source_fieldname, "doc.reference_name"))
-	elif dimension.reqd and doctype == "Packed Item":
-		fields.append(
-			(
-				source_fieldname,
-				"doc.parent_detail_docname and parent.doctype in ['Delivery Note', 'Sales Invoice', 'POS Invoice']",
-			)
-		)
-	elif dimension.reqd:
-		fields.append((source_fieldname, None))
-	elif backend_condition:
-		fields.append((source_fieldname, backend_condition))
-
-	# Rejected dimension field (only present on purchase rows). Enforced only when the dimension
-	# is mandatory for the row AND there is a rejected quantity.
-	if doctype in ["Purchase Invoice Item", "Purchase Receipt Item"]:
-		if dimension.reqd:
-			fields.append((f"rejected_{source_fieldname}", "doc.rejected_qty > 0"))
-		elif backend_condition:
-			fields.append((f"rejected_{source_fieldname}", f"({backend_condition}) and doc.rejected_qty > 0"))
-
-	# Target/transfer dimension field used for internal transfers (mirrors the old
-	# `add_transfer_field` behaviour). When the dimension is `reqd` the field inherits the
-	# transfer display condition, otherwise it inherits the server-side mandatory condition.
-	if (dimension.reqd or backend_condition) and doctype in [
-		"Stock Entry Detail",
-		"Sales Invoice Item",
-		"Delivery Note Item",
-		"Purchase Invoice Item",
-		"Purchase Receipt Item",
-	]:
-		if doctype in ["Purchase Invoice Item", "Purchase Receipt Item"]:
-			transfer_fieldname, display_condition = (
-				f"from_{source_fieldname}",
-				"parent.is_internal_supplier == 1",
-			)
-		elif doctype == "Stock Entry Detail":
-			transfer_fieldname, display_condition = f"to_{source_fieldname}", "doc.t_warehouse"
-		else:
-			transfer_fieldname, display_condition = (
-				f"to_{source_fieldname}",
-				"parent.is_internal_customer == 1",
-			)
-
-		# The transfer field only applies to internal transfers, so its mandatory check is always
-		# gated on the display condition; the backend condition narrows it further.
-		if dimension.reqd:
-			transfer_condition = display_condition
-		else:
-			transfer_condition = f"({display_condition}) and ({backend_condition})"
-
-		fields.append((transfer_fieldname, transfer_condition))
+	if transfer_field := TRANSFER_DIMENSION_FIELDS.get(doctype):
+		prefix, display_condition = transfer_field
+		fields.append((prefix + fieldname, join_conditions(display_condition, backend_condition)))
 
 	return fields
+
+
+def join_conditions(*conditions) -> str | None:
+	return " and ".join(f"({condition})" for condition in conditions if condition) or None
 
 
 @frappe.whitelist()
@@ -509,6 +504,8 @@ def delete_dimension(dimension):
 
 @frappe.whitelist()
 def get_parent_fields(child_doctype, dimension_name):
+	frappe.has_permission("Inventory Dimension", "read", throw=True)
+
 	parent_doctypes = frappe.get_all("DocField", fields=["parent"], filters={"options": child_doctype})
 
 	fields = []

@@ -538,7 +538,8 @@
    "label": "Supplier Quotation Item",
    "no_copy": 1,
    "options": "Supplier Quotation Item",
-   "read_only": 1
+   "read_only": 1,
+   "search_index": 1
   },
   {
    "default": "0",
@@ -930,7 +931,8 @@
    "no_copy": 1,
    "options": "Job Card",
    "print_hide": 1,
-   "read_only": 1
+   "read_only": 1,
+   "search_index": 1
   },
   {
    "fieldname": "distributed_discount_amount",
@@ -968,7 +970,7 @@
  "index_web_pages_for_search": 1,
  "istable": 1,
  "links": [],
- "modified": "2026-09-30 23:24:44.044604",
+ "modified": "2026-12-22 11:09:39.112643",
  "modified_by": "Administrator",
  "module": "Buying",
  "name": "Purchase Order Item",

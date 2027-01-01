@@ -7,6 +7,7 @@ from frappe import _, bold
 from frappe.model.document import Document
 from frappe.model.meta import get_field_precision
 from frappe.query_builder.custom import ConstantColumn
+from frappe.query_builder.functions import IfNull
 from frappe.utils import cint, flt
 
 import erpnext
@@ -61,6 +62,7 @@ class LandedCostVoucher(Document):
 		self.set("items", [])
 		for pr in self.get("purchase_receipts"):
 			if pr.receipt_document_type and pr.receipt_document:
+				check_receipt_document_access(pr.receipt_document_type, pr.receipt_document)
 				pr_items = get_pr_items(pr)
 
 				for d in pr_items:
@@ -91,9 +93,23 @@ class LandedCostVoucher(Document):
 			self.get_items_from_purchase_receipts()
 
 		self.set_applicable_charges_on_item()
+		self.set_vendor_invoice_amounts()
 		self.set_total_vendor_invoices_cost()
 		self.validate_vendor_invoice_claims()
 		self.validate_mandatory_dimensions()
+
+	def set_vendor_invoice_amounts(self):
+		"""Claim what is left on the invoice when the amount is blank or kept from a changed invoice."""
+		before = self.get_doc_before_save()
+		saved_rows = {row.name: row for row in before.vendor_invoices} if before else {}
+		for row in self.vendor_invoices:
+			saved = saved_rows.get(row.name)
+			is_stale = (
+				saved and saved.vendor_invoice != row.vendor_invoice and flt(saved.amount) == flt(row.amount)
+			)
+			if row.vendor_invoice and (not flt(row.amount) or is_stale):
+				frappe.has_permission("Purchase Invoice", "read", row.vendor_invoice, throw=True)
+				row.amount = get_unclaimed_amount(row.vendor_invoice, self.company)
 
 	def set_total_vendor_invoices_cost(self):
 		self.total_vendor_invoices_cost = 0.0
@@ -221,7 +237,7 @@ class LandedCostVoucher(Document):
 			account_type, is_group = frappe.get_cached_value(
 				"Account", row.expense_account, ["account_type", "is_group"]
 			)
-			if account_type == "Stock" or is_group:
+			if account_type in ("Stock", "Receivable", "Payable") or is_group:
 				frappe.throw(
 					_("Row {0}: Account {1} cannot be used for landed cost charges").format(
 						row.idx, frappe.bold(row.expense_account)
@@ -418,10 +434,7 @@ class LandedCostVoucher(Document):
 
 	@frappe.whitelist()
 	def get_receipt_document_details(self, receipt_document_type: str, receipt_document: str):
-		if receipt_document_type not in RECEIPT_DOCUMENT_TYPES:
-			frappe.throw(_("Receipt Document Type {0} is not supported").format(receipt_document_type))
-
-		frappe.has_permission(receipt_document_type, "read", receipt_document, throw=True)
+		check_receipt_document_access(receipt_document_type, receipt_document)
 		if receipt_document_type in [
 			"Purchase Invoice",
 			"Purchase Receipt",
@@ -589,21 +602,14 @@ class LandedCostVoucher(Document):
 	@frappe.whitelist()
 	def get_vendor_invoice_amount(self, vendor_invoice: str):
 		frappe.has_permission("Purchase Invoice", "read", vendor_invoice, throw=True)
-		filters = frappe._dict(
-			{
-				"name": vendor_invoice,
-				"company": self.company,
-			}
-		)
+		return {"amount": get_unclaimed_amount(vendor_invoice, self.company)}
 
-		query = get_vendor_invoice_query(filters)
 
-		result = query.run(as_dict=True)
-		amount = result[0].unclaimed_amount if result else 0.0
+def check_receipt_document_access(receipt_document_type, receipt_document):
+	if receipt_document_type not in RECEIPT_DOCUMENT_TYPES:
+		frappe.throw(_("Receipt Document Type {0} is not supported").format(receipt_document_type))
 
-		return {
-			"amount": amount,
-		}
+	frappe.has_permission(receipt_document_type, "select", receipt_document, throw=True)
 
 
 def get_pr_items(purchase_receipt):
@@ -640,6 +646,10 @@ def get_pr_items(purchase_receipt):
 			pr_item.amount.as_("base_amount"),
 		)
 
+		# secondary items take their share of the cost from the finished good
+		query = query.where(IfNull(pr_item.secondary_item_type, "") == "")
+		query = query.where(IfNull(pr_item.valuation_type, "") == "")
+
 	elif purchase_receipt.receipt_document_type == "Stock Entry":
 		query = query.select(
 			pr_item.basic_rate.as_("base_rate"),
@@ -666,7 +676,11 @@ def get_vendor_invoices(doctype, txt, searchfield, start, page_len, filters):
 	if txt and txt.lower().startswith(("select", "delete", "update")):
 		frappe.throw(_("Invalid search query"), title=_("Invalid Query"))
 
-	query = get_vendor_invoice_query(filters)
+	query = get_vendor_invoice_query(filters).where(
+		frappe.qb.DocType("Purchase Invoice").name.isin(
+			frappe.qb.get_query("Purchase Invoice", fields=["name"], ignore_permissions=False)
+		)
+	)
 
 	if txt:
 		query = query.where(frappe.qb.DocType(doctype).name.like(f"%{txt}%"))
@@ -703,6 +717,11 @@ def get_claimed_landed_cost(vendor_invoice, exclude_voucher=None, for_update=Fal
 		query = query.for_update()
 
 	return sum(flt(amount) for amount in query.run(pluck=True))
+
+
+def get_unclaimed_amount(vendor_invoice, company):
+	result = get_vendor_invoice_query({"name": vendor_invoice, "company": company}).run(as_dict=True)
+	return result[0].unclaimed_amount if result else 0.0
 
 
 def get_vendor_invoice_query(filters):
